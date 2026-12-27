@@ -10,7 +10,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, UNIT_M3
+from .const import CONF_COLD_ID, CONF_HOT_ID, DOMAIN, PRIMARY_METERS, UNIT_M3
 from .coordinator import MosRuWaterCoordinator
 from .entity import build_device_info
 
@@ -23,21 +23,29 @@ async def async_setup_entry(
     coordinator: MosRuWaterCoordinator = hass.data[DOMAIN][entry.entry_id]
     dev = build_device_info(entry)
     eid = entry.entry_id
-    async_add_entities([
-        MosRuWaterValueSensor(coordinator, dev, eid, "cold_cur", "Холодная (mos.ru)",        "cold_current",  "mdi:water",             "cold_number"),
-        MosRuWaterValueSensor(coordinator, dev, eid, "hot_cur",  "Горячая (mos.ru)",          "hot_current",   "mdi:water-thermometer", "hot_number"),
-        MosRuWaterValueSensor(coordinator, dev, eid, "cold",     "Холодная (отправлено)",      "last_cold",     "mdi:water-check"),
-        MosRuWaterValueSensor(coordinator, dev, eid, "hot",      "Горячая (отправлено)",       "last_hot",      "mdi:water-check"),
+    config = {**entry.data, **entry.options}
+    sensors = [
         MosRuWaterStatusSensor(coordinator, dev, eid),
         MosRuWaterDateSensor(coordinator, dev, eid),
-        MosRuWaterInspectionSensor(coordinator, dev, eid, "cold", "Поверка холодного счётчика", "cold_inspection_date"),
-        MosRuWaterInspectionSensor(coordinator, dev, eid, "hot",  "Поверка горячего счётчика",  "hot_inspection_date"),
-        MosRuWaterInspectionStatusSensor(coordinator, dev, eid, "cold", "Статус поверки холодного", "cold_inspection_status"),
-        MosRuWaterInspectionStatusSensor(coordinator, dev, eid, "hot",  "Статус поверки горячего",  "hot_inspection_status"),
-        MosRuWaterReadingPeriodSensor(coordinator, dev, eid, "cold", "Период показания холодного", "cold_reading_period"),
-        MosRuWaterReadingPeriodSensor(coordinator, dev, eid, "hot",  "Период показания горячего",  "hot_reading_period"),
         MosRuWaterSubmitAvailableSensor(coordinator, dev, eid),
-    ])
+    ]
+    if config.get(CONF_COLD_ID):
+        sensors.extend([
+            MosRuWaterValueSensor(coordinator, dev, eid, "cold_cur", "Холодная (mos.ru)",        "cold_current",  "mdi:water",             "cold_number"),
+            MosRuWaterValueSensor(coordinator, dev, eid, "cold",     "Холодная (отправлено)",      "last_cold",     "mdi:water-check"),
+            MosRuWaterInspectionSensor(coordinator, dev, eid, "cold", "Поверка холодного счётчика", "cold_inspection_date"),
+            MosRuWaterInspectionStatusSensor(coordinator, dev, eid, "cold", "Статус поверки холодного", "cold_inspection_status"),
+            MosRuWaterReadingPeriodSensor(coordinator, dev, eid, "cold", "Период показания холодного", "cold_reading_period"),
+        ])
+    if config.get(CONF_HOT_ID):
+        sensors.extend([
+            MosRuWaterValueSensor(coordinator, dev, eid, "hot_cur",  "Горячая (mos.ru)",          "hot_current",   "mdi:water-thermometer", "hot_number"),
+            MosRuWaterValueSensor(coordinator, dev, eid, "hot",      "Горячая (отправлено)",       "last_hot",      "mdi:water-check"),
+            MosRuWaterInspectionSensor(coordinator, dev, eid, "hot",  "Поверка горячего счётчика",  "hot_inspection_date"),
+            MosRuWaterInspectionStatusSensor(coordinator, dev, eid, "hot",  "Статус поверки горячего",  "hot_inspection_status"),
+            MosRuWaterReadingPeriodSensor(coordinator, dev, eid, "hot",  "Период показания горячего",  "hot_reading_period"),
+        ])
+    async_add_entities(sensors)
 
 
 class MosRuWaterValueSensor(CoordinatorEntity[MosRuWaterCoordinator], SensorEntity):
@@ -198,11 +206,13 @@ class MosRuWaterSubmitAvailableSensor(CoordinatorEntity[MosRuWaterCoordinator], 
     def native_value(self) -> str:
         data = self.coordinator.data or {}
         readonly = {
-            "холодная": data.get("cold_readonly", True),
-            "горячая": data.get("hot_readonly", True),
+            **{label: data[f"{kind}_readonly"] for kind, (_, _, label) in PRIMARY_METERS.items()
+               if f"{kind}_readonly" in data},
             **{f"ID {meter_id}": blocked for meter_id, blocked in data.get("extra_readonly", {}).items()},
         }
         blocked = [label for label, is_readonly in readonly.items() if is_readonly]
+        if not readonly:
+            return "нет"
         if not blocked:
             return "да"
         if len(blocked) == len(readonly):
@@ -213,7 +223,6 @@ class MosRuWaterSubmitAvailableSensor(CoordinatorEntity[MosRuWaterCoordinator], 
     def extra_state_attributes(self) -> dict:
         data = self.coordinator.data or {}
         return {
-            "cold_readonly": data.get("cold_readonly"),
-            "hot_readonly": data.get("hot_readonly"),
+            **{key: data[key] for key in ("cold_readonly", "hot_readonly") if key in data},
             **({"extra_readonly": data["extra_readonly"]} if data.get("extra_readonly") else {}),
         }

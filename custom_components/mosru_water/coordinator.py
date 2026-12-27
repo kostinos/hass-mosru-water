@@ -26,9 +26,8 @@ from .api import (
 from .const import (
     DOMAIN,
     CONF_PAYCODE, CONF_FLAT, CONF_USER_PLACE_ID,
-    CONF_COLD_ID, CONF_HOT_ID,
-    CONF_COLD_ENTITY, CONF_HOT_ENTITY, CONF_EXTRA_METERS, CONF_SUBMIT_DAY,
-    CONF_SESSION_COOKIES,
+    CONF_EXTRA_METERS, CONF_SUBMIT_DAY,
+    CONF_SESSION_COOKIES, PRIMARY_METERS,
     UPDATE_INTERVAL_MINUTES,
     ED_SESSION_REFRESH_SECONDS,
 )
@@ -61,8 +60,8 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return {
             "place": str(cfg.get(CONF_USER_PLACE_ID) or ""),
             "meters": {
-                "холодная": cfg.get(CONF_COLD_ID),
-                "горячая": cfg.get(CONF_HOT_ID),
+                **{label: cfg[id_key] for id_key, _, label in PRIMARY_METERS.values()
+                   if cfg.get(id_key)},
                 **{f"ID {key}": key for key in cfg.get(CONF_EXTRA_METERS, {})},
             },
         }
@@ -269,28 +268,26 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             info = device_map.get(meter_id, {})
             return info.get("readonly", True) or self._already_submitted(info, label, period, saved)
 
-        cold_info = device_map.get(cfg.get(CONF_COLD_ID, ""), {})
-        hot_info  = device_map.get(cfg.get(CONF_HOT_ID, ""), {})
-
-        return {
-            "available_meters":       device_map,
+        result = {
+            "available_meters": device_map,
             "extra_readonly": {
                 meter_id: unavailable(meter_id, f"ID {meter_id}")
                 for meter_id in cfg.get(CONF_EXTRA_METERS, {})
             },
-            "cold_current":           cold_info.get("current_reading"),
-            "hot_current":            hot_info.get("current_reading"),
-            "cold_readonly":          unavailable(cfg.get(CONF_COLD_ID, ""), "холодная"),
-            "hot_readonly":           unavailable(cfg.get(CONF_HOT_ID, ""), "горячая"),
-            "cold_inspection_date":   cold_info.get("inspection_date"),
-            "hot_inspection_date":    hot_info.get("inspection_date"),
-            "cold_inspection_status": cold_info.get("inspection_status", ""),
-            "hot_inspection_status":  hot_info.get("inspection_status", ""),
-            "cold_reading_period":    cold_info.get("reading_period"),
-            "hot_reading_period":     hot_info.get("reading_period"),
-            "cold_number":            cold_info.get("number"),
-            "hot_number":             hot_info.get("number"),
         }
+        for kind, (id_key, _, label) in PRIMARY_METERS.items():
+            if not (meter_id := cfg.get(id_key)):
+                continue
+            info = device_map.get(meter_id, {})
+            result.update({
+                f"{kind}_current": info.get("current_reading"),
+                f"{kind}_readonly": unavailable(meter_id, label),
+                f"{kind}_inspection_date": info.get("inspection_date"),
+                f"{kind}_inspection_status": info.get("inspection_status", ""),
+                f"{kind}_reading_period": info.get("reading_period"),
+                f"{kind}_number": info.get("number"),
+            })
+        return result
 
     async def async_submit_now(self) -> dict[str, Any]:
         """Отправить показания прямо сейчас (вызывается из button.py)."""
@@ -348,10 +345,15 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         cfg = self._get_effective_config()
         extra_meters = cfg.get(CONF_EXTRA_METERS, {})
-        bindings = [
-            (cfg[CONF_COLD_ID], cfg[CONF_COLD_ENTITY], "холодная"),
-            (cfg[CONF_HOT_ID], cfg[CONF_HOT_ENTITY], "горячая"),
-        ]
+        bindings = []
+        for id_key, entity_key, label in PRIMARY_METERS.values():
+            meter_id, entity = cfg.get(id_key), cfg.get(entity_key)
+            if bool(meter_id) != bool(entity):
+                raise UpdateFailed("Для счётчика нужны ID и сенсор показаний")
+            if meter_id:
+                bindings.append((meter_id, entity, label))
+        if not bindings:
+            raise UpdateFailed("Настройте хотя бы один счётчик воды")
         bindings.extend(
             (meter_id, entity_id, f"ID {meter_id}")
             for meter_id, entity_id in extra_meters.items()
@@ -459,9 +461,9 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._invalidate_client()
             partial = {'last_status': 'partial', 'operation_results': outcomes,
                        'submission_period': period}
-            for label, key in (('холодная', 'last_cold'), ('горячая', 'last_hot')):
+            for kind, (_, _, label) in PRIMARY_METERS.items():
                 if outcomes.get(label, {}).get('stage') == 'submitted':
-                    partial[key] = outcomes[label]['value']
+                    partial[f"last_{kind}"] = outcomes[label]['value']
                     partial['last_submitted_at'] = dt_util.now()
             if isinstance(err, MosRuAuthError):
                 auth_failure = ConfigEntryAuthFailed("Сессия портала истекла после частичной записи")
@@ -473,8 +475,8 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         result = {
             "submission_period": period,
             "last_status": "already_submitted" if all_already_submitted else "success",
-            "cold_response": responses["холодная"],
-            "hot_response": responses["горячая"],
+            **{f"{kind}_response": responses[label]
+               for kind, (_, _, label) in PRIMARY_METERS.items() if label in responses},
             "operation_results": outcomes,
         }
         if all_already_submitted:
@@ -482,9 +484,9 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             _LOGGER.info("Отправлены показания %d счётчиков", len(readings) - len(already))
             result["last_submitted_at"] = dt_util.now()
-        for label, key in (("холодная", "last_cold"), ("горячая", "last_hot")):
-            if outcomes[label]["stage"] == "submitted":
-                result[key] = outcomes[label]["value"]
+        for kind, (_, _, label) in PRIMARY_METERS.items():
+            if outcomes.get(label, {}).get("stage") == "submitted":
+                result[f"last_{kind}"] = outcomes[label]["value"]
         return result
 
     async def _async_update_data(self) -> dict[str, Any]:
@@ -528,7 +530,8 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if "last_status" not in result:
             meters = device_data["available_meters"]
             targets = self._submission_scope(cfg)["meters"]
-            if all(meters.get(key, {}).get("reading_period") == period for key in targets.values()):
+            if targets and all(meters.get(key, {}).get("reading_period") == period
+                               for key in targets.values()):
                 result["last_status"] = "already_submitted"
                 result["operation_results"] = {
                     label: {"stage": "already_submitted"} for label in targets

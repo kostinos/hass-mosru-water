@@ -75,6 +75,7 @@
       "entity_not_found": "Sensor not found in Home Assistant",
       "wrong_unit": "Sensor must return a value in m³",
       "invalid_code": "Invalid confirmation code. Please try again.",
+      "require_meter": "Enter at least one water meter ID.",
       "required": "This field is required",
       "cannot_get_places": "Could not get the apartment list from Electronic House: {error}. Submit the form again to retry.",
       "duplicate_counters": "Choose different cold and hot water meters",

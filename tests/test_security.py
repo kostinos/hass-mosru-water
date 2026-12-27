@@ -247,9 +247,9 @@ class ReadingSafetyTests(unittest.TestCase):
         self.assertEqual([call.kwargs['period'] for call in self.client.send_reading.call_args_list],
                          ['2026-12-31', '2026-12-31'])
 
-    def poll_after_restart(self, data):
+    def poll_after_restart(self, data, options=None):
         # New coordinator, JSON round-trip through the config entry, no in-memory state.
-        entry = SimpleNamespace(data=json.loads(json.dumps(data)), options={})
+        entry = SimpleNamespace(data=json.loads(json.dumps(data)), options=options or {})
         coordinator = namespace['MosRuWaterCoordinator']()
         coordinator._entry = entry
         coordinator._io_lock = threading.Lock()
@@ -267,6 +267,72 @@ class ReadingSafetyTests(unittest.TestCase):
         )
         result = asyncio.run(coordinator._async_update_data())
         return result, entry.data
+
+    def test_existing_pair_uses_options_over_entry_data(self):
+        options = {**self.config, "submit_day": 20}
+        data = {**self.config, "cold_counter_id": "old-cold", "hot_counter_id": "old-hot",
+                "cold_entity": "sensor.old_cold", "hot_entity": "sensor.old_hot", "submit_day": 15}
+        result, saved = self.poll_after_restart(data, options)
+        self.assertEqual(result["last_status"], "success")
+        self.assertEqual([call.args[1] for call in self.client.send_reading.call_args_list],
+                         ["cold", "hot"])
+        self.assertEqual(saved["last_submission"]["scope"]["meters"],
+                         {"холодная": "cold", "горячая": "hot"})
+        self.assertEqual(saved["cold_counter_id"], "old-cold")
+        self.client.reset_mock()
+        restored, _ = self.poll_after_restart(saved, options)
+        self.assert_no_writes()
+        self.assertEqual(restored["operation_results"], result["operation_results"])
+
+    def test_single_meter_submit_and_restart(self):
+        for kind, label, value in (("cold", "холодная", 106), ("hot", "горячая", 52)):
+            with self.subTest(kind=kind):
+                config = {kind + "_counter_id": kind, kind + "_entity": "sensor." + kind}
+                self.client.reset_mock()
+                initial, saved = self.poll_after_restart(config)
+                self.client.send_reading.assert_called_once_with(
+                    "synthetic-place", kind, value, period="2026-12-31"
+                )
+                self.client.remove_last_indication.assert_not_called()
+                self.assertEqual(initial["last_status"], "success")
+                self.assertEqual(initial["operation_results"], {label: {"stage": "submitted", "value": value}})
+                self.assertEqual(initial["last_" + kind], value)
+                self.assertEqual(saved["last_submission"]["scope"]["meters"], {label: kind})
+                self.client.reset_mock()
+                restored, _ = self.poll_after_restart(saved)
+                self.assert_no_writes()
+                self.assertEqual(restored["last_status"], "success")
+                self.assertTrue(restored[kind + "_readonly"])
+                other = "cold" if kind == "hot" else "hot"
+                self.assertNotIn(other + "_readonly", restored)
+                self.assertNotIn("last_" + other, restored)
+
+    def test_single_meter_already_submitted_and_explicit_replacement(self):
+        for kind in ("cold", "hot"):
+            with self.subTest(kind=kind):
+                self.config.clear()
+                self.config.update({kind + "_counter_id": kind, kind + "_entity": "sensor." + kind})
+                self.set_current_period()
+                self.client.reset_mock()
+                self.coordinator._last_write_at = float("-inf")
+                self.assertEqual(self.coordinator._submit()["last_status"], "already_submitted")
+                self.assert_no_writes()
+                self.coordinator._last_write_at = float("-inf")
+                self.assertEqual(self.coordinator._submit(replace=True)["last_status"], "success")
+                self.client.remove_last_indication.assert_called_once_with("synthetic-place", kind)
+                self.client.send_reading.assert_called_once()
+
+    def test_missing_or_incomplete_primary_binding_rejected_before_writes(self):
+        for config in ({}, {"cold_counter_id": "cold"}, {"hot_entity": "sensor.hot"},
+                       {"cold_counter_id": "cold", "cold_entity": "sensor.cold", "hot_counter_id": "hot"}):
+            with self.subTest(config=config):
+                self.config.clear()
+                self.config.update(config)
+                self.coordinator._last_write_at = float("-inf")
+                with self.assertRaises(namespace["UpdateFailed"]):
+                    self.coordinator._submit()
+                self.assert_no_writes()
+                self.coordinator._prepare_client.assert_not_called()
 
     def test_restart_restores_success_and_skips_stale_portal(self):
         initial, saved = self.poll_after_restart(self.config)

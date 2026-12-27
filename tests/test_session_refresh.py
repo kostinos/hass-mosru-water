@@ -1,5 +1,6 @@
 """Exercise coordinator session expiry and recovery without running HA."""
 import ast
+import runpy
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -37,8 +38,7 @@ class SessionRefreshTest(unittest.TestCase):
               'MosRuAuthError': AuthError, 'MosRuTemporaryError': TemporaryError,
               'MosRuApiError': ApiError, 'ConfigEntryAuthFailed': ReauthRequired,
               'UpdateFailed': ApiError, '_LOGGER': Mock()}
-        for name in ('USER_PLACE_ID', 'PAYCODE', 'FLAT', 'COLD_ID', 'HOT_ID', 'EXTRA_METERS'):
-            ns['CONF_' + name] = name.lower()
+        ns.update(runpy.run_path(str(SOURCE.parent / "const.py")))
         exec(compile(ast.fix_missing_locations(module), str(SOURCE), 'exec'), ns)
         self.coordinator = ns['MosRuWaterCoordinator']()
         self.coordinator._io_lock = threading.Lock()
