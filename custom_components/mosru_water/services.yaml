@@ -29,3 +29,23 @@ replace_readings:
       example: 01JABCDEF0123456789
       selector:
         text:
+
+retry_readings:
+  name: Повторить отправку после проверки портала
+  description: >-
+    Только для частичной отправки за текущий период. Сначала проверьте показания
+    на mos.ru. Действие отправляет только ещё не внесённые показания без удаления.
+  fields:
+    confirm_checked:
+      name: Показания на портале проверены
+      description: Подтвердите, что проверили результат предыдущей отправки на mos.ru.
+      required: true
+      default: false
+      selector:
+        boolean:
+    entry_id:
+      name: ID записи
+      description: Укажите запись интеграции, если настроено несколько квартир.
+      required: false
+      selector:
+        text:

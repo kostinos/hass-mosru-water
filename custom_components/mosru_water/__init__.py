@@ -26,11 +26,18 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS = ["sensor", "button"]
 
 SERVICE_REPLACE_READINGS = "replace_readings"
+SERVICE_RETRY_READINGS = "retry_readings"
 ATTR_ENTRY_ID = "entry_id"
 
 _REPLACE_SCHEMA = vol.Schema({
     vol.Optional(ATTR_ENTRY_ID): cv.string,
     vol.Required('confirm', default=False): cv.boolean,
+})
+
+
+_RETRY_SCHEMA = vol.Schema({
+    vol.Optional(ATTR_ENTRY_ID): cv.string,
+    vol.Required("confirm_checked", default=False): cv.boolean,
 })
 
 
@@ -85,43 +92,45 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 def _async_register_services(hass: HomeAssistant) -> None:
     """Зарегистрировать сервисы домена (однократно)."""
-    if hass.services.has_service(DOMAIN, SERVICE_REPLACE_READINGS):
-        return
-
-    async def _handle_replace(call: ServiceCall) -> None:
-        """Перезаписать показания: удалить последние и отправить текущие.
-
-        Отдельный сервис, а не автоматика: удаляется последнее показание
-        независимо от источника, поэтому решение принимает пользователь.
-        """
-        if call.data.get('confirm') is not True:
-            raise ServiceValidationError('Для удаления показаний укажите confirm: true')
+    async def handle(call: ServiceCall, *, retry: bool) -> None:
+        confirmation = "confirm_checked" if retry else "confirm"
+        if call.data.get(confirmation) is not True:
+            raise ServiceValidationError(f"Для выполнения операции укажите {confirmation}: true")
         coordinators: dict[str, MosRuWaterCoordinator] = hass.data.get(DOMAIN, {})
         entry_id = call.data.get(ATTR_ENTRY_ID)
         if entry_id:
             coordinator = coordinators.get(entry_id)
             if coordinator is None:
                 raise ServiceValidationError(f"Запись {entry_id} не найдена")
-            targets = [coordinator]
         elif len(coordinators) == 1:
-            targets = list(coordinators.values())
+            coordinator = next(iter(coordinators.values()))
         else:
+            raise ServiceValidationError("Укажите entry_id выбранной квартиры")
+
+        if retry:
+            result = await coordinator.async_retry_readings()
+        else:
+            result = await coordinator.async_replace_readings()
+        coordinator.async_set_updated_data({**(coordinator.data or {}), **result})
+        if result.get("last_status") == "partial":
             raise ServiceValidationError(
-                "Настроено несколько записей mosru_water — укажите entry_id"
+                "Операция выполнена частично. Проверьте показания на mos.ru перед повтором."
             )
 
-        for coordinator in targets:
-            result = await coordinator.async_replace_readings()
-            merged = dict(coordinator.data or {})
-            merged.update(result)
-            coordinator.async_set_updated_data(merged)
-            if result.get('last_status') == 'partial':
-                raise ServiceValidationError(
-                    'Операция выполнена частично. Проверьте показания на mos.ru перед повтором.')
+    async def handle_replace(call: ServiceCall) -> None:
+        await handle(call, retry=False)
 
-    async_register_admin_service(
-        hass, DOMAIN, SERVICE_REPLACE_READINGS, _handle_replace, schema=_REPLACE_SCHEMA
-    )
+    async def handle_retry(call: ServiceCall) -> None:
+        await handle(call, retry=True)
+
+    if not hass.services.has_service(DOMAIN, SERVICE_REPLACE_READINGS):
+        async_register_admin_service(
+            hass, DOMAIN, SERVICE_REPLACE_READINGS, handle_replace, schema=_REPLACE_SCHEMA
+        )
+    if not hass.services.has_service(DOMAIN, SERVICE_RETRY_READINGS):
+        async_register_admin_service(
+            hass, DOMAIN, SERVICE_RETRY_READINGS, handle_retry, schema=_RETRY_SCHEMA
+        )
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -136,4 +145,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[DOMAIN].pop(entry.entry_id)
         if not hass.data[DOMAIN]:
             hass.services.async_remove(DOMAIN, SERVICE_REPLACE_READINGS)
+            hass.services.async_remove(DOMAIN, SERVICE_RETRY_READINGS)
     return unload_ok

@@ -326,8 +326,11 @@ def _parse_api_response(resp: requests.Response, *, write: bool = False) -> dict
         )
     # ed.mos.ru сообщает об ошибке в поле "error" строкой, а не флагом.
     err_text = data.get("error") if isinstance(data.get("error"), str) else None
-    if err_text and "уже внесено" in err_text:
+    if (resp.status_code == 400 and err_text
+            and err_text.strip().removesuffix(".") == "Показание за данный период уже внесено"):
         raise MosRuAlreadySubmittedError('Показание за период уже внесено')
+    if write and resp.ok and (err_text or data.get("error")):
+        raise MosRuUncertainWriteError("Получена ошибка без подтверждения результата записи")
     # Прочие HTTP-ошибки (404 на неверный эндпоинт, 400 на плохой payload и т.п.).
     # Проверяем после разбора JSON, чтобы включить в сообщение текст от сервера.
     if not resp.ok:

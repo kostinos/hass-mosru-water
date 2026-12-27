@@ -182,7 +182,7 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _already_submitted(info: dict[str, Any], meter_id: str, period: str, confirmed: set[str]) -> bool:
         return info.get("reading_period") == period or meter_id in confirmed
 
-    def _persist_operation_guard(self, result: dict[str, Any]) -> None:
+    def _persist_operation_guard(self, result: dict[str, Any], *, confirmed_retry: bool = False) -> None:
         """Сохранять подтверждённые операции и неопределённые исходы между запусками."""
         data = dict(self._entry.data)
         cfg = self._get_effective_config()
@@ -190,7 +190,8 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         period = result["submission_period"]
         if (result.get("last_status") == "already_submitted"
                 and previous.get("period") == period
-                and previous.get("last_status") in ("success", "partial")):
+                and previous.get("last_status") in ("success", "partial")
+                and not confirmed_retry):
             return
         scope = self._submission_scope(cfg)
         saved = {
@@ -317,7 +318,13 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Отправить показания прямо сейчас (вызывается из button.py)."""
         return await self._async_manual_submit(replace=False)
 
-    async def _async_manual_submit(self, *, replace: bool) -> dict[str, Any]:
+    async def async_retry_readings(self) -> dict[str, Any]:
+        """Повторить обычную отправку после явного подтверждения проверки портала."""
+        return await self._async_manual_submit(replace=False, confirmed_retry=True)
+
+    async def _async_manual_submit(
+        self, *, replace: bool, confirmed_retry: bool = False,
+    ) -> dict[str, Any]:
         last = max(self._last_write_at, getattr(self, '_last_manual_at', float('-inf')))
         if self._manual_pending or self._io_lock.locked() or time.monotonic() - last < 60:
             raise UpdateFailed('Операция уже выполняется или недавно выполнялась; попробуйте позже')
@@ -325,9 +332,9 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_manual_at = time.monotonic()
         try:
             result = await self.hass.async_add_executor_job(
-                functools.partial(self._submit, replace=replace))
+                functools.partial(self._submit, replace=replace, confirmed_retry=confirmed_retry))
             self._persist_user_place_id()
-            self._persist_operation_guard(result)
+            self._persist_operation_guard(result, confirmed_retry=confirmed_retry)
             self._persist_cookies()
             self._update_availability(result)
             return result
@@ -348,7 +355,7 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         return await self._async_manual_submit(replace=True)
 
-    def _submit(self, *, replace: bool = False) -> dict[str, Any]:
+    def _submit(self, *, replace: bool = False, confirmed_retry: bool = False) -> dict[str, Any]:
         """Serialize reads/writes on the Session and reject overlapping mutations."""
         if not self._io_lock.acquire(blocking=False):
             raise UpdateFailed('Операция с mos.ru уже выполняется')
@@ -356,11 +363,11 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if time.monotonic() - self._last_write_at < 60:
                 raise UpdateFailed('Подождите минуту перед повторной отправкой')
             self._last_write_at = time.monotonic()
-            return self._submit_unlocked(replace=replace)
+            return self._submit_unlocked(replace=replace, confirmed_retry=confirmed_retry)
         finally:
             self._io_lock.release()
 
-    def _submit_unlocked(self, *, replace: bool = False) -> dict[str, Any]:
+    def _submit_unlocked(self, *, replace: bool = False, confirmed_retry: bool = False) -> dict[str, Any]:
         """Отправить показания на ed.mos.ru.
 
         replace=True — сначала удалить последнее показание, чтобы перезаписать
@@ -388,9 +395,15 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         period = _period_end_of_month(dt_util.now().date())
         saved = self._saved_submission(cfg)
         confirmed = self._confirmed_ids(saved, period)
-        if (saved.get("period") == period and saved.get("last_status") == "partial"
-                and saved["scope"] != self._submission_scope(cfg)):
-            raise UpdateFailed("После частичной отправки изменились привязки. Проверьте показания на портале")
+        partial = saved.get("period") == period and saved.get("last_status") == "partial"
+        legacy_partial = cfg.get("submission_blocked_month") == period[:7]
+        if confirmed_retry and not (partial or legacy_partial):
+            raise UpdateFailed("Нет частичной отправки за текущий расчётный период")
+        if partial or legacy_partial:
+            if not confirmed_retry or replace:
+                raise UpdateFailed("Проверьте портал и подтвердите повтор через mosru_water.retry_readings")
+            if partial and saved["scope"] != self._submission_scope(cfg):
+                raise UpdateFailed("После частичной отправки изменились привязки. Проверьте показания на портале")
         readings = [
             (meter_id, normalized_reading(self._read_sensor(entity_id)), label)
             for meter_id, entity_id, label in bindings

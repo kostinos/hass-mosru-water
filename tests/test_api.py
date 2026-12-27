@@ -220,6 +220,26 @@ class ClientCallsTest(unittest.TestCase):
                 self._reply(200, {"data": {"result": True, "counterId": 900101}})
                 method(*args)
 
+    def test_http_success_with_error_does_not_confirm_write(self):
+        for error in ("Ошибка сервиса", True, {"message": "unknown"}, "Показание за данный период уже внесено."):
+            with self.subTest(error=error):
+                self._reply(200, {"error": error, "data": {"result": True}})
+                with self.assertRaises(api.MosRuUncertainWriteError):
+                    self.client.send_reading("900001", "900101", 100.0)
+                with self.assertRaises(api.MosRuUncertainWriteError):
+                    self.client.remove_last_indication("900001", "900101")
+
+    def test_only_known_duplicate_message_is_accepted(self):
+        for message in ("Заявление уже внесено в реестр", "Показание за данный период уже внесено. Ошибка"):
+            with self.subTest(message=message):
+                self._reply(400, {"error": message})
+                with self.assertRaises(MosRuApiError) as caught:
+                    self.client.send_reading("900001", "900101", 100.0)
+                self.assertNotIsInstance(caught.exception, MosRuAlreadySubmittedError)
+        self._reply(400, {"error": " Показание за данный период уже внесено "})
+        with self.assertRaises(MosRuAlreadySubmittedError):
+            self.client.send_reading("900001", "900101", 100.0)
+
     def test_send_reading_propagates_already_submitted(self):
         self._reply(400, {"code": 400, "error": "Показание за данный период уже внесено."})
         with self.assertRaises(MosRuAlreadySubmittedError):

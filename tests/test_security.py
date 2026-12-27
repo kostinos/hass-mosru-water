@@ -493,6 +493,90 @@ class ReadingSafetyTests(unittest.TestCase):
         self.assertEqual(restored['last_status'], 'partial')
         self.assertEqual(restored['operation_results'], initial['operation_results'])
 
+    def test_http_error_after_put_persists_partial_instead_of_retrying(self):
+        client = api.MosRuClient()
+        client._session = Mock()
+        self.coordinator._prepare_client.return_value = (client, "1")
+        primary = FakeResponse(200, {"data": [{"userPlaceId": 1, "activeCounters": [
+            {"counterId": key, "enableTransfer": True,
+             "lastIndication": {"period": info["reading_period"], "indication": info["current_reading"]}}
+            for key, info in self.info.items()
+        ]}]})
+        client._session.request.side_effect = [
+            primary, primary, FakeResponse(200, {"error": "Ошибка сервиса"}), primary,
+        ]
+        result, saved = self.poll_after_restart(self.config)
+        self.assertEqual(result["last_status"], "partial")
+        restored, _ = self.poll_after_restart(saved)
+        self.assertEqual(restored["last_status"], "partial")
+        self.assertEqual([x.args[0] for x in client._session.request.call_args_list],
+                         ["GET", "GET", "PUT", "GET"])
+
+    def test_partial_blocks_button_and_replace_until_confirmed_retry(self):
+        self.client.send_reading.side_effect = [{}, api.MosRuUncertainWriteError()]
+        _, saved = self.poll_after_restart(self.config)
+        self.client.reset_mock()
+        self.client.send_reading.side_effect = None
+        self.coordinator._entry = SimpleNamespace(data=saved, options={})
+        self.coordinator._get_effective_config.side_effect = lambda: self.coordinator._entry.data
+        self.coordinator._persist_user_place_id = Mock()
+        self.coordinator._persist_cookies = Mock()
+        self.coordinator.hass.async_add_executor_job = AsyncMock(side_effect=lambda fn: fn())
+        self.coordinator.hass.config_entries = SimpleNamespace(
+            async_update_entry=lambda entry, data: setattr(entry, "data", data)
+        )
+        for operation in (self.coordinator.async_submit_now, self.coordinator.async_replace_readings):
+            self.coordinator._last_manual_at = self.coordinator._last_write_at = float("-inf")
+            with self.assertRaises(namespace["UpdateFailed"]):
+                asyncio.run(operation())
+            self.assert_no_writes()
+        self.coordinator._last_manual_at = self.coordinator._last_write_at = float("-inf")
+        result = asyncio.run(self.coordinator.async_retry_readings())
+        self.assertEqual(result["last_status"], "success")
+        self.client.send_reading.assert_called_once_with("synthetic-place", "hot", 52, period="2026-12-31")
+        self.client.remove_last_indication.assert_not_called()
+        self.client.reset_mock()
+        restored, _ = self.poll_after_restart(self.coordinator._entry.data)
+        self.assertEqual(restored["last_status"], "success")
+        self.assert_no_writes()
+
+    def test_confirmed_retry_resolves_portal_confirmed_partial_without_writes(self):
+        self.client.send_reading.side_effect = api.MosRuUncertainWriteError()
+        _, saved = self.poll_after_restart(self.config)
+        self.client.reset_mock()
+        self.set_current_period()
+        self.config.update(saved)
+        self.coordinator._entry = SimpleNamespace(data=self.config, options={})
+        self.coordinator.hass.config_entries = SimpleNamespace(
+            async_update_entry=lambda entry, data: setattr(entry, "data", data)
+        )
+        result = self.coordinator._submit(confirmed_retry=True)
+        self.assertEqual(result["last_status"], "already_submitted")
+        self.coordinator._persist_operation_guard(result, confirmed_retry=True)
+        restored, _ = self.poll_after_restart(self.coordinator._entry.data)
+        self.assertEqual(restored["last_status"], "already_submitted")
+        self.assert_no_writes()
+
+    def test_confirmed_retry_requires_partial_and_unchanged_bindings(self):
+        with self.assertRaises(namespace["UpdateFailed"]):
+            self.coordinator._submit(confirmed_retry=True)
+        self.assert_no_writes()
+        self.client.send_reading.side_effect = api.MosRuUncertainWriteError()
+        _, saved = self.poll_after_restart(self.config)
+        self.config.update(saved)
+        self.configure_four_meters()
+        self.client.reset_mock()
+        self.coordinator._last_write_at = float("-inf")
+        with self.assertRaises(namespace["UpdateFailed"]):
+            self.coordinator._submit(confirmed_retry=True)
+        self.assert_no_writes()
+
+    def test_legacy_partial_blocks_ordinary_manual_submit(self):
+        self.config["submission_blocked_month"] = "2026-12"
+        with self.assertRaises(namespace["UpdateFailed"]):
+            self.coordinator._submit()
+        self.assert_no_writes()
+
     def test_partial_survives_added_meter_and_restart_with_old_config_entry(self):
         self.config[const.CONF_USER_PLACE_ID] = "synthetic-place"
         self.client.send_reading.side_effect = api.MosRuUncertainWriteError()
@@ -736,7 +820,7 @@ class ServiceAuthorizationTests(unittest.IsolatedAsyncioTestCase):
                       and node.name == 'async_unload_entry')
         module = ast.Module(body=[ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0), method], type_ignores=[])
         ns = dict(DOMAIN='mosru_water', PLATFORMS=['sensor', 'button'],
-                  SERVICE_REPLACE_READINGS='replace_readings')
+                  SERVICE_REPLACE_READINGS='replace_readings', SERVICE_RETRY_READINGS='retry_readings')
         exec(compile(ast.fix_missing_locations(module), 'unload_entry', 'exec'), ns)
         lock = threading.Lock()
         coordinator = SimpleNamespace(_io_lock=lock, _manual_pending=False)
@@ -747,6 +831,8 @@ class ServiceAuthorizationTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await ns['async_unload_entry'](hass, SimpleNamespace(entry_id='entry')))
         hass.config_entries.async_unload_platforms.assert_not_called()
         self.assertTrue(await ns['async_unload_entry'](hass, SimpleNamespace(entry_id='entry')))
+        self.assertEqual([x.args[1] for x in hass.services.async_remove.call_args_list],
+                         ["replace_readings", "retry_readings"])
 
     async def test_confirmation_and_admin_registration(self):
         tree = ast.parse((ROOT / '__init__.py').read_text())
@@ -755,20 +841,36 @@ class ServiceAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         module = ast.Module(body=[ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0), method], type_ignores=[])
         registration = Mock()
         validation = type('ServiceValidationError', (Exception,), {})
-        ns = dict(DOMAIN='mosru_water', SERVICE_REPLACE_READINGS='replace_readings', ATTR_ENTRY_ID='entry_id',
-                  _REPLACE_SCHEMA=None, async_register_admin_service=registration, ServiceValidationError=validation)
+        ns = dict(DOMAIN='mosru_water', SERVICE_REPLACE_READINGS='replace_readings',
+                  SERVICE_RETRY_READINGS='retry_readings', ATTR_ENTRY_ID='entry_id',
+                  _REPLACE_SCHEMA=None, _RETRY_SCHEMA=None,
+                  async_register_admin_service=registration, ServiceValidationError=validation)
         exec(compile(ast.fix_missing_locations(module), 'service_registration', 'exec'), ns)
         coordinator = SimpleNamespace(async_replace_readings=AsyncMock(return_value={'last_status': 'success'}),
             data={}, async_set_updated_data=Mock())
         hass = SimpleNamespace(services=SimpleNamespace(has_service=lambda *args: False),
                                data={'mosru_water': {'entry': coordinator}})
         ns['_async_register_services'](hass)
-        handler = registration.call_args.args[3]
+        handlers = {call.args[2]: call.args[3] for call in registration.call_args_list}
+        handler = handlers["replace_readings"]
         with self.assertRaises(validation):
             await handler(SimpleNamespace(data={}))
         coordinator.async_replace_readings.assert_not_called()
         await handler(SimpleNamespace(data={'confirm': True}))
         coordinator.async_replace_readings.assert_awaited_once()
+        retry = handlers["retry_readings"]
+        coordinator.async_retry_readings = AsyncMock(return_value={"last_status": "success"})
+        for data in ({}, {"confirm_checked": False}, {"confirm": True}, {"confirm_checked": 1}):
+            with self.assertRaises(validation):
+                await retry(SimpleNamespace(data=data))
+        coordinator.async_retry_readings.assert_not_called()
+        hass.data["mosru_water"]["other"] = Mock()
+        with self.assertRaises(validation):
+            await retry(SimpleNamespace(data={"confirm_checked": True}))
+        await retry(SimpleNamespace(data={"entry_id": "entry", "confirm_checked": True}))
+        coordinator.async_retry_readings.assert_awaited_once()
+        coordinator.async_replace_readings.assert_awaited_once()
+        coordinator.async_set_updated_data.assert_called_with({"last_status": "success"})
 
 
 if __name__ == '__main__':

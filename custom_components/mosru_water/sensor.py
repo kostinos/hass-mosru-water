@@ -205,6 +205,8 @@ class MosRuWaterSubmitAvailableSensor(CoordinatorEntity[MosRuWaterCoordinator], 
     @property
     def native_value(self) -> str:
         data = self.coordinator.data or {}
+        if data.get("last_status") == "partial":
+            return "нет"
         readonly = {
             **{label: data[f"{kind}_readonly"] for kind, (_, _, label) in PRIMARY_METERS.items()
                if f"{kind}_readonly" in data},
@@ -224,5 +226,6 @@ class MosRuWaterSubmitAvailableSensor(CoordinatorEntity[MosRuWaterCoordinator], 
         data = self.coordinator.data or {}
         return {
             **{key: data[key] for key in ("cold_readonly", "hot_readonly") if key in data},
+            **({"blocked_reason": "partial"} if data.get("last_status") == "partial" else {}),
             **({"extra_readonly": data["extra_readonly"]} if data.get("extra_readonly") else {}),
         }

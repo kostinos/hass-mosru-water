@@ -70,6 +70,17 @@ class SensorSetupTest(unittest.IsolatedAsyncioTestCase):
                 sensor.coordinator.data[kind + "_readonly"] = True
                 self.assertEqual(sensor.native_value, "нет")
 
+    async def test_partial_blocks_availability_until_resolved(self):
+        for kinds in (["hot"], ["cold", "hot"]):
+            with self.subTest(kinds=kinds):
+                sensor = await self.sensors(kinds)
+                sensor.coordinator.data["last_status"] = "partial"
+                self.assertEqual(sensor.native_value, "нет")
+                self.assertEqual(sensor.extra_state_attributes["blocked_reason"], "partial")
+                sensor.coordinator.data["last_status"] = "success"
+                self.assertNotIn("blocked_reason", sensor.extra_state_attributes)
+                self.assertEqual(sensor.native_value, "да")
+
     async def test_pair_keeps_all_existing_ids_and_partial_status(self):
         sensor = await self.sensors(["cold", "hot"])
         self.assertEqual(sensor.native_value, "да")
