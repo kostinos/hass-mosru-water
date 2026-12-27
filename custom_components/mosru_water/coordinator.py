@@ -20,6 +20,7 @@ from .api import (
     MosRuApiError,
     MosRuClient,
     MosRuTemporaryError,
+    MosRuUncertainWriteError,
     _period_end_of_month,
     normalized_reading,
 )
@@ -417,7 +418,7 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 try:
                     client.remove_last_indication(user_place_id, counter_id)
                 except (MosRuAuthError, MosRuApiError) as err:
-                    if not isinstance(err, MosRuTemporaryError):
+                    if not isinstance(err, (MosRuTemporaryError, MosRuUncertainWriteError)):
                         outcomes[label]["stage"] = "delete_rejected"
                     raise
                 outcomes[label]['stage'] = 'send_unknown_after_delete'
@@ -428,6 +429,10 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 outcomes[label]['stage'] = 'submitted'
                 return response
             except MosRuAlreadySubmittedError:
+                if replace:
+                    # DELETE уже подтверждён, а новое значение не принято.
+                    outcomes[label]["stage"] = "send_rejected_after_delete"
+                    raise
                 # Портал не перезаписывает показание за период: это не сбой,
                 # а сигнал «уже сдано». Перезапись — отдельной командой.
                 _LOGGER.info("%s: показание за период уже внесено на портале", label)
@@ -435,7 +440,7 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 outcomes[label]['stage'] = 'already_submitted'
                 return None
             except (MosRuAuthError, MosRuApiError) as err:
-                if not isinstance(err, MosRuTemporaryError):
+                if not isinstance(err, (MosRuTemporaryError, MosRuUncertainWriteError)):
                     outcomes[label]["stage"] = "send_rejected_after_delete" if replace else "send_rejected"
                 raise
 

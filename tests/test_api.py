@@ -196,6 +196,18 @@ class ClientCallsTest(unittest.TestCase):
         with self.assertRaises(MosRuApiError):
             self.client.send_reading("900001", "900101", 100.0)
 
+    def test_unknown_write_response_is_uncertain_without_retry(self):
+        for method in (self.client.send_reading, self.client.remove_last_indication):
+            args = ("900001", "900101", 100.0) if method == self.client.send_reading else ("900001", "900101")
+            for payload in ({"data": {"success": True}}, {"data": {"result": "false"}},
+                            {"data": {"result": 1}}, {"data": None}, [], _INVALID):
+                with self.subTest(method=method.__name__, payload=payload):
+                    self.session.request.reset_mock()
+                    self.session.request.return_value = FakeResponse(200, payload, text="response")
+                    with self.assertRaises(api.MosRuUncertainWriteError):
+                        method(*args)
+                    self.session.request.assert_called_once()
+
     def test_send_reading_propagates_already_submitted(self):
         self._reply(400, {"code": 400, "error": "Показание за данный период уже внесено."})
         with self.assertRaises(MosRuAlreadySubmittedError):
@@ -356,9 +368,36 @@ class CountersParsingTest(unittest.TestCase):
         with self.assertRaises(MosRuApiError):
             self.client.get_device_info("900001")
 
-    def test_missing_active_counters_is_empty(self):
-        self.session.request.return_value = FakeResponse(200, {"data": [{"userPlaceId": 1}]})
+    def test_missing_active_counters_uses_fallback(self):
+        self.session.request.side_effect = [
+            FakeResponse(200, {"data": [{"userPlaceId": 900001, "counters": []}]}),
+            self.fallback_response(),
+        ]
+        self.assertEqual(self.client.get_counters("900001")[0]["id"], "900101")
+        self.assertTrue(self.session.request.call_args.args[1].endswith("/getWaterInformation"))
+
+    def test_explicit_empty_active_counters_does_not_use_fallback(self):
+        self.session.request.return_value = FakeResponse(200, {"data": [{"userPlaceId": 1, "activeCounters": []}]})
         self.assertEqual(self.client.get_counters("1"), [])
+        self.session.request.assert_called_once()
+
+    def test_unconfirmed_transfer_permission_or_period_is_readonly(self):
+        for field, value in (("enableTransfer", None), ("enableTransfer", "false"),
+                             ("enableTransfer", 1), ("period", None), ("period", "2026-02-31")):
+            with self.subTest(field=field, value=value):
+                counter = {"counterId": 1, "enableTransfer": True,
+                           "lastIndication": {"indication": 12, "period": "2026-08-31"}}
+                target = counter if field == "enableTransfer" else counter["lastIndication"]
+                if value is None:
+                    del target[field]
+                else:
+                    target[field] = value
+                self.session.request.return_value = FakeResponse(200, {
+                    "data": [{"userPlaceId": 1, "activeCounters": [counter]}],
+                })
+                info = self.client.get_device_info("1")["1"]
+                self.assertTrue(info["readonly"])
+                self.assertEqual(info["current_reading"], 12)
 
 
 # Ответ getInfo: квартиры лежат в data.addresses, flat приходит числом.

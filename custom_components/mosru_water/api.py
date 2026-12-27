@@ -279,6 +279,10 @@ class MosRuTemporaryError(MosRuApiError):
     """Сервис mos.ru временно недоступен — имеет смысл повторить позже."""
 
 
+class MosRuUncertainWriteError(MosRuApiError):
+    """Запрос мог изменить показания, но портал не подтвердил результат."""
+
+
 class MosRuAlreadySubmittedError(MosRuApiError):
     """Показание за этот период уже внесено на портале.
 
@@ -289,7 +293,7 @@ class MosRuAlreadySubmittedError(MosRuApiError):
     """
 
 
-def _parse_api_response(resp: requests.Response) -> dict:
+def _parse_api_response(resp: requests.Response, *, write: bool = False) -> dict:
     """Проверить HTTP-ответ API и вернуть распарсенный JSON.
 
     Raises:
@@ -307,8 +311,12 @@ def _parse_api_response(resp: requests.Response) -> dict:
     try:
         data = resp.json()
     except ValueError as err:
+        if write and resp.ok:
+            raise MosRuUncertainWriteError("Не удалось прочитать ответ на запись") from err
         raise MosRuApiError("Неожиданный формат ответа") from err
     if not isinstance(data, dict):
+        if write and resp.ok:
+            raise MosRuUncertainWriteError("Неизвестный формат ответа на запись")
         raise MosRuApiError('Неожиданный формат ответа')
 
     code = str(data.get("code", "")).lower()
@@ -788,7 +796,7 @@ class MosRuClient:
                 last_err = MosRuTemporaryError("Сетевая ошибка mos.ru")
                 continue
             try:
-                return _parse_api_response(resp)
+                return _parse_api_response(resp, write=method in ("PUT", "DELETE"))
             except MosRuTemporaryError as err:
                 last_err = err
         raise last_err
@@ -957,8 +965,6 @@ class MosRuClient:
                 continue
             found = True
             counters = place.get("activeCounters")
-            if counters is None:
-                continue
             if not isinstance(counters, list):
                 raise MosRuApiError("Неожиданный формат списка счётчиков")
             for c in counters:
@@ -970,12 +976,19 @@ class MosRuClient:
                 last = c.get("lastIndication") or {}
                 if not isinstance(last, dict):
                     raise MosRuApiError("Неожиданный формат показания")
+                period = last.get("period")
+                try:
+                    valid_period = (
+                        isinstance(period, str) and date.fromisoformat(period).isoformat() == period
+                    )
+                except ValueError:
+                    valid_period = False
                 result[counter_id] = {
                     "type":              c.get("typeName", ""),
                     "number":            c.get("num", ""),
                     "current_reading":   last.get("indication"),
-                    "reading_period":    last.get("period"),
-                    "readonly":          not c.get("enableTransfer", True),
+                    "reading_period":    period if valid_period else None,
+                    "readonly":          c.get("enableTransfer") is not True or not valid_period,
                     "inspection_date":   c.get("checkUpDate"),
                     "inspection_status": c.get("checkupStatus", ""),
                 }
@@ -1026,6 +1039,17 @@ class MosRuClient:
             }
         return result
 
+    @staticmethod
+    def _confirm_write(data: dict, rejection: str) -> dict:
+        """Только явный логический результат подтверждает успех или отказ."""
+        payload = data.get("data")
+        result = payload.get("result") if isinstance(payload, dict) else None
+        if result is False:
+            raise MosRuApiError(rejection)
+        if result is not True:
+            raise MosRuUncertainWriteError("Портал не подтвердил результат записи")
+        return data
+
     def send_reading(
         self,
         user_place_id: str,
@@ -1042,8 +1066,7 @@ class MosRuClient:
         Raises:
             MosRuAlreadySubmittedError: за этот период показание уже внесено.
         """
-        # Без ретраев: повтор может создать дубль. Временный сбой поднимается
-        # наружу, отправку повторит координатор.
+        # Повтор без проверки портала может создать дубль.
         data = self._request_json(
             "PUT",
             f"{_ED_COUNTERS}/addIndications/",
@@ -1055,9 +1078,7 @@ class MosRuClient:
             },
             headers=_XHR_HEADERS,
         )
-        if not (data.get("data") or {}).get("result"):
-            raise MosRuApiError('Показание не принято')
-        return data
+        return self._confirm_write(data, 'Показание не принято')
 
     def remove_last_indication(self, user_place_id: str, counter_id: str) -> dict:
         """Удалить последнее показание счётчика на портале.
@@ -1075,6 +1096,4 @@ class MosRuClient:
             params={"counterId": counter_id, "userPlaceId": user_place_id},
             headers=_XHR_HEADERS,
         )
-        if not (data.get("data") or {}).get("result"):
-            raise MosRuApiError('Показание не удалено')
-        return data
+        return self._confirm_write(data, 'Показание не удалено')

@@ -21,7 +21,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 import requests
-from test_api import api
+from test_api import api, FakeResponse
 
 ROOT = Path(__file__).parents[1] / 'custom_components' / 'mosru_water'
 spec = importlib.util.spec_from_file_location('security_constants', ROOT / 'const.py')
@@ -39,6 +39,7 @@ namespace.update(dict(threading=threading, time=time, functools=functools,
     MosRuClient=api.MosRuClient, MosRuAuthError=api.MosRuAuthError,
     MosRuApiError=api.MosRuApiError, MosRuTemporaryError=api.MosRuTemporaryError,
     MosRuAlreadySubmittedError=api.MosRuAlreadySubmittedError,
+    MosRuUncertainWriteError=api.MosRuUncertainWriteError,
     normalized_reading=api.normalized_reading, _period_end_of_month=api._period_end_of_month,
     UpdateFailed=type('UpdateFailed', (Exception,), {}),
     ConfigEntryAuthFailed=type('ConfigEntryAuthFailed', (Exception,), {})))
@@ -197,6 +198,74 @@ class ReadingSafetyTests(unittest.TestCase):
         with self.assertRaises(namespace['ConfigEntryAuthFailed']):
             self.coordinator._submit()
         self.assertNotIn("last_submission", self.config)
+
+    def test_conflict_after_delete_stops_before_second_meter(self):
+        self.set_current_period()
+        client = api.MosRuClient()
+        client._session = Mock()
+        self.coordinator._prepare_client.return_value = (client, "1")
+        primary = FakeResponse(200, {"data": [{"userPlaceId": 1, "activeCounters": [
+            {"counterId": key, "enableTransfer": True,
+             "lastIndication": {"period": info["reading_period"], "indication": info["current_reading"]}}
+            for key, info in self.info.items()
+        ]}]})
+        client._session.request.side_effect = [
+            primary, primary, FakeResponse(200, {"data": {"result": True}}),
+            FakeResponse(400, {"error": "Показание за данный период уже внесено."}),
+        ]
+        result = self.coordinator._submit(replace=True)
+        self.assertEqual(result["last_status"], "partial")
+        self.assertEqual(result["operation_results"]["холодная"]["stage"], "send_rejected_after_delete")
+        calls = client._session.request.call_args_list
+        self.assertEqual([call.args[0] for call in calls], ["GET", "GET", "DELETE", "PUT"])
+        self.assertEqual([call.kwargs["params"]["counterId"] for call in calls[2:]], ["cold", "cold"])
+        self.assertNotIn("горячая", result["operation_results"])
+
+    def test_unknown_write_result_blocks_automatic_retry_after_restart(self):
+        self.client.send_reading.side_effect = api.MosRuUncertainWriteError()
+        result, saved = self.poll_after_restart(self.config)
+        self.assertEqual(result["last_status"], "partial")
+        self.assertEqual(result["operation_results"]["холодная"]["stage"], "send_unknown")
+        self.client.send_reading.assert_called_once()
+        self.client.reset_mock()
+        restored, _ = self.poll_after_restart(saved)
+        self.assertEqual(restored["last_status"], "partial")
+        self.assert_no_writes()
+
+    def test_unknown_delete_result_stops_before_put(self):
+        self.set_current_period()
+        self.client.remove_last_indication.side_effect = api.MosRuUncertainWriteError()
+        result = self.coordinator._submit(replace=True)
+        self.assertEqual(result["last_status"], "partial")
+        self.assertEqual(result["operation_results"]["холодная"]["stage"], "delete_unknown")
+        self.client.remove_last_indication.assert_called_once()
+        self.client.send_reading.assert_not_called()
+
+    def test_changed_portal_fields_block_both_writes(self):
+        client = api.MosRuClient()
+        client._session = Mock()
+        self.coordinator._prepare_client.return_value = (client, "1")
+        for field, value in (("enableTransfer", None), ("enableTransfer", "false"), ("period", None)):
+            with self.subTest(field=field, value=value):
+                self.coordinator._last_write_at = float("-inf")
+                client._session.reset_mock()
+                counters = [
+                    {"counterId": key, "enableTransfer": True,
+                     "lastIndication": {"period": "2026-11-30", "indication": info["current_reading"]}}
+                    for key, info in self.info.items()
+                ]
+                target = counters[1] if field == "enableTransfer" else counters[1]["lastIndication"]
+                if value is None:
+                    del target[field]
+                else:
+                    target[field] = value
+                client._session.request.return_value = FakeResponse(200, {
+                    "data": [{"userPlaceId": 1, "activeCounters": counters}],
+                })
+                with self.assertRaises(namespace["UpdateFailed"]):
+                    self.coordinator._submit()
+                client._session.request.assert_called_once()
+                self.assertEqual(client._session.request.call_args.args[0], "GET")
 
     def test_rejected_put_after_delete_is_still_partial(self):
         self.set_current_period()
