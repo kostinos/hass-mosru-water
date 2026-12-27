@@ -245,15 +245,16 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         cfg = self._get_effective_config()
         client, user_place_id = self._prepare_client()
 
+        expected_ids = set(self._submission_scope(cfg)["meters"].values())
         try:
             try:
-                device_map = client.get_device_info(user_place_id)
+                device_map = client.get_device_info(user_place_id, expected_ids=expected_ids)
             except MosRuAuthError:
                 # Reading is safe to repeat; never retry PUT/DELETE this way.
                 _LOGGER.info("Сессия ed.mos.ru отклонена; восстанавливаем перед повторным чтением")
                 self._ed_authorized_at = None
                 client, user_place_id = self._prepare_client()
-                device_map = client.get_device_info(user_place_id)
+                device_map = client.get_device_info(user_place_id, expected_ids=expected_ids)
         except MosRuAuthError as err:
             self._invalidate_client()
             raise ConfigEntryAuthFailed(str(err)) from err

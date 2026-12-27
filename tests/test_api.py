@@ -208,6 +208,18 @@ class ClientCallsTest(unittest.TestCase):
                         method(*args)
                     self.session.request.assert_called_once()
 
+    def test_write_response_must_match_requested_meter_when_id_present(self):
+        for method, args in (
+            (self.client.send_reading, ("900001", "900101", 100.0)),
+            (self.client.remove_last_indication, ("900001", "900101")),
+        ):
+            with self.subTest(method=method.__name__):
+                self._reply(200, {"data": {"result": True, "counterId": 900102}})
+                with self.assertRaises(api.MosRuUncertainWriteError):
+                    method(*args)
+                self._reply(200, {"data": {"result": True, "counterId": 900101}})
+                method(*args)
+
     def test_send_reading_propagates_already_submitted(self):
         self._reply(400, {"code": 400, "error": "Показание за данный период уже внесено."})
         with self.assertRaises(MosRuAlreadySubmittedError):
@@ -340,6 +352,61 @@ class CountersParsingTest(unittest.TestCase):
             self.session.request.side_effect = [FakeResponse(404, {}), response]
             with self.assertRaises(MosRuApiError):
                 self.client.get_device_info("900001")
+
+    def test_missing_configured_meter_triggers_second_source(self):
+        first = _COUNTERS_PAYLOAD["data"][0]["activeCounters"][0]
+        self.session.request.side_effect = [
+            FakeResponse(200, {"data": [{"userPlaceId": 900001, "activeCounters": [first]}]}),
+            self.fallback_response(counterId=900102, typeName="ГВС"),
+        ]
+        info = self.client.get_device_info("900001", expected_ids={"900101", "900102"})
+        self.assertEqual(set(info), {"900102"})
+        self.assertTrue(info["900102"]["readonly"])
+        self.assertEqual(self.session.request.call_count, 2)
+
+    def test_single_configured_meter_needs_no_second_source(self):
+        first = _COUNTERS_PAYLOAD["data"][0]["activeCounters"][0]
+        self.session.request.return_value = FakeResponse(200, {
+            "data": [{"userPlaceId": 900001, "activeCounters": [first]}],
+        })
+        info = self.client.get_device_info("900001", expected_ids={"900101"})
+        self.assertEqual(set(info), {"900101"})
+        self.session.request.assert_called_once()
+
+    def test_invalid_primary_record_uses_fallback_without_mixing_sources(self):
+        first = _COUNTERS_PAYLOAD["data"][0]["activeCounters"][0]
+        for change in ({"counterId": "900101"}, {"counterId": True}, {"counterId": None},
+                       {"num": "<html>login</html>"}, {"typeName": ["ХВС"]},
+                       {"lastIndication": {"indication": "12.5"}}, {"lastIndication": {"indication": False}}):
+            with self.subTest(change=change):
+                second = {**first, "counterId": 900102, **change}
+                self.session.request.side_effect = [
+                    FakeResponse(200, {"data": [{"userPlaceId": 900001, "activeCounters": [first, second]}]}),
+                    self.fallback_response(),
+                ]
+                info = self.client.get_device_info("900001")
+                self.assertEqual(set(info), {"900101"})
+                self.assertTrue(info["900101"]["fallback"])
+
+    def test_duplicate_or_html_in_fallback_rejected(self):
+        duplicate = self.fallback_response()
+        counters = duplicate._payload["data"]["counters"]
+        counters[1] = {**counters[0], "counterId": str(counters[0]["counterId"])}
+        for response in (self.fallback_response(num="<b>login</b>"), duplicate):
+            self.session.request.side_effect = [FakeResponse(404, {}), response]
+            with self.assertRaises(MosRuApiError):
+                self.client.get_device_info("900001")
+
+    def test_same_sample_from_both_sources_preserves_common_fields(self):
+        primary = self.client.get_device_info("900001")["900101"]
+        self.session.request.side_effect = [
+            FakeResponse(404, {}), self.fallback_response(currentPeriodValue=483.0, lastPeriodValue=483.0),
+        ]
+        fallback = self.client.get_device_info("900001")["900101"]
+        for field in ("number", "type", "current_reading", "reading_period", "inspection_date"):
+            self.assertEqual(primary[field], fallback[field], field)
+        self.assertEqual(fallback["inspection_status"], "")
+        self.assertTrue(fallback["readonly"])
 
     def test_get_counters(self):
         self.assertEqual(self.client.get_counters("900001"), [

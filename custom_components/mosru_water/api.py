@@ -945,14 +945,39 @@ class MosRuClient:
             for meter_id, info in self.get_device_info(user_place_id).items()
         ]
 
-    def get_device_info(self, user_place_id: str) -> dict[str, dict]:
-        """Основной источник — listByPayerCode, резервный — getWaterInformation."""
+    def get_device_info(
+        self, user_place_id: str, *, expected_ids: set[str] | None = None,
+    ) -> dict[str, dict]:
+        """Сверить список с привязками HA, если они уже известны."""
         try:
-            return self._primary_device_info(user_place_id)
+            meters = self._primary_device_info(user_place_id)
+            if expected_ids and not expected_ids.issubset(meters):
+                raise MosRuApiError("В основном ответе отсутствуют настроенные счётчики")
+            return meters
         except MosRuAuthError:
             raise  # Координатор обновит сессию и повторит чтение.
         except MosRuApiError:
             return self._water_information(user_place_id)
+
+    @staticmethod
+    def _counter_identity(counter: dict, seen: dict) -> str:
+        """Проверить идентификатор и текстовые поля до добавления в список."""
+        raw = counter.get("counterId")
+        if type(raw) not in (int, str) or not raw or not str(raw).strip() or str(raw) in seen:
+            raise MosRuApiError("Некорректный или повторный ID счётчика")
+        for field in ("num", "typeName", "checkupStatus"):
+            value = counter.get(field)
+            if value is not None and (
+                    not isinstance(value, str) or re.search(r"<\s*/?\s*[a-zA-Z][^>]*>", value)
+            ):
+                raise MosRuApiError("Некорректное текстовое поле счётчика")
+        return str(raw)
+
+    @staticmethod
+    def _check_reading(value: object) -> None:
+        if value is not None and (type(value) not in (int, float)
+                                  or not 0 <= value <= 1_000_000_000):
+            raise MosRuApiError("Некорректное показание счётчика воды")
 
     def _primary_device_info(self, user_place_id: str) -> dict[str, dict]:
         result: dict[str, dict] = {}
@@ -970,12 +995,13 @@ class MosRuClient:
             for c in counters:
                 if not isinstance(c, dict):
                     raise MosRuApiError("Неожиданный формат счётчика")
-                counter_id = str(c.get("counterId") or "")
-                if not counter_id or counter_id in result:
-                    continue
-                last = c.get("lastIndication") or {}
+                counter_id = self._counter_identity(c, result)
+                last = c.get("lastIndication")
+                if last is None:
+                    last = {}
                 if not isinstance(last, dict):
                     raise MosRuApiError("Неожиданный формат показания")
+                self._check_reading(last.get("indication"))
                 period = last.get("period")
                 try:
                     valid_period = (
@@ -1015,15 +1041,11 @@ class MosRuClient:
                 raise MosRuApiError("Неожиданный формат счётчика воды")
             if not counter["isActive"]:
                 continue
-            counter_id = str(counter.get("counterId") or "")
-            if not counter_id or counter_id in result:
-                raise MosRuApiError("Некорректный ID счётчика воды")
+            counter_id = self._counter_identity(counter, result)
             current = counter.get("currentPeriodValue")
             previous = counter.get("lastPeriodValue")
-            for value in (current, previous):
-                if value is not None and (type(value) not in (int, float)
-                                          or not 0 <= value <= 1_000_000_000):
-                    raise MosRuApiError("Некорректное показание счётчика воды")
+            self._check_reading(current)
+            self._check_reading(previous)
             # lastPeriod относится к lastPeriodValue. Для другого значения
             # текущего периода в ответе нет однозначной даты.
             period = counter.get("lastPeriod") if current is None or current == previous else None
@@ -1040,10 +1062,13 @@ class MosRuClient:
         return result
 
     @staticmethod
-    def _confirm_write(data: dict, rejection: str) -> dict:
+    def _confirm_write(data: dict, counter_id: str, rejection: str) -> dict:
         """Только явный логический результат подтверждает успех или отказ."""
         payload = data.get("data")
         result = payload.get("result") if isinstance(payload, dict) else None
+        if (isinstance(payload, dict) and "counterId" in payload
+                and str(payload["counterId"]) != str(counter_id)):
+            raise MosRuUncertainWriteError("Ответ относится к другому счётчику")
         if result is False:
             raise MosRuApiError(rejection)
         if result is not True:
@@ -1078,7 +1103,7 @@ class MosRuClient:
             },
             headers=_XHR_HEADERS,
         )
-        return self._confirm_write(data, 'Показание не принято')
+        return self._confirm_write(data, counter_id, 'Показание не принято')
 
     def remove_last_indication(self, user_place_id: str, counter_id: str) -> dict:
         """Удалить последнее показание счётчика на портале.
@@ -1096,4 +1121,4 @@ class MosRuClient:
             params={"counterId": counter_id, "userPlaceId": user_place_id},
             headers=_XHR_HEADERS,
         )
-        return self._confirm_write(data, 'Показание не удалено')
+        return self._confirm_write(data, counter_id, 'Показание не удалено')

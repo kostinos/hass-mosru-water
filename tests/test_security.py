@@ -337,6 +337,33 @@ class ReadingSafetyTests(unittest.TestCase):
         result = asyncio.run(coordinator._async_update_data())
         return result, entry.data
 
+    def test_incomplete_sources_do_not_trigger_writes_or_merge_snapshots(self):
+        client = api.MosRuClient()
+        client._session = Mock()
+        self.coordinator._prepare_client.return_value = (client, "1")
+        client._session.request.side_effect = [
+            FakeResponse(200, {"data": [{"userPlaceId": 1, "activeCounters": [{
+                "counterId": "cold", "enableTransfer": True,
+                "lastIndication": {"period": "2026-11-30", "indication": 100},
+            }]}]}),
+            FakeResponse(200, {"data": {"userPlaceId": 1, "counters": [{
+                "counterId": "hot", "isActive": True, "lastPeriodValue": 50,
+                "lastPeriod": "2026-11-30",
+            }]}}),
+        ]
+        result, _ = self.poll_after_restart(self.config)
+        self.assertIsNone(result["cold_current"])
+        self.assertEqual(result["hot_current"], 50)
+        self.assertTrue(result["cold_readonly"])
+        self.assertTrue(result["hot_readonly"])
+        self.assertEqual([x.args[0] for x in client._session.request.call_args_list], ["GET", "GET"])
+
+    def test_poll_checks_all_configured_meter_ids(self):
+        self.configure_four_meters()
+        self.poll_after_restart(self.config)
+        self.assertEqual(self.client.get_device_info.call_args_list[0].kwargs["expected_ids"],
+                         {"cold", "hot", "cold-extra", "hot-extra"})
+
     def test_fallback_is_read_only_for_auto_manual_and_replace(self):
         for info in self.info.values():
             info.update(fallback=True, readonly=True)
