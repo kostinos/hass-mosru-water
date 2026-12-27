@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import runpy
 import asyncio
 import importlib.util
 import json
@@ -83,6 +84,7 @@ def load_flow_methods():
         "_write_qr_svg": Mock(return_value="/local/mosru_water_qr.svg?t=123"),
         "_delete_qr_svg": Mock(),
     }
+    namespace["PRIMARY_METERS"] = runpy.run_path(str(SOURCE.parent / "const.py"))["PRIMARY_METERS"]
     exec(compile(ast.fix_missing_locations(module), str(SOURCE), "exec"), namespace)
     return namespace["MosRuWaterConfigFlow"], namespace
 

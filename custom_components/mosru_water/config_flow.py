@@ -30,7 +30,7 @@ from .const import (
     CONF_COLD_ID, CONF_HOT_ID,
     CONF_COLD_ENTITY, CONF_HOT_ENTITY, CONF_EXTRA_METERS, CONF_SUBMIT_DAY,
     CONF_SESSION_COOKIES,
-    UNIT_M3,
+    PRIMARY_METERS, UNIT_M3,
 )
 from .identity import place_title, place_unique_id, places_match
 
@@ -512,10 +512,12 @@ class MosRuWaterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return await self.async_step_meter_sources()
             self._suggested_counters = pick_counters(self._counters)
             cold_id, hot_id = self._suggested_counters
-            if cold_id and hot_id and cold_id != hot_id:
-                # Обычная квартира: один ХВС и один ГВС — спрашивать нечего.
-                self._data[CONF_COLD_ID] = cold_id
-                self._data[CONF_HOT_ID] = hot_id
+            if ((len(self._counters) == 1 and (cold_id or hot_id))
+                    or (cold_id and hot_id and cold_id != hot_id)):
+                if cold_id:
+                    self._data[CONF_COLD_ID] = cold_id
+                if hot_id:
+                    self._data[CONF_HOT_ID] = hot_id
                 return await self.async_step_sensors()
 
         # ── Счётчики найдены, но выбор неоднозначен ──────────────────────
@@ -570,15 +572,15 @@ class MosRuWaterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             cold_id = user_input.get(CONF_COLD_ID, "").strip()
             hot_id  = user_input.get(CONF_HOT_ID, "").strip()
-            if not cold_id:
-                errors[CONF_COLD_ID] = "required"
-            if not hot_id:
-                errors[CONF_HOT_ID] = "required"
+            if not cold_id and not hot_id:
+                errors["base"] = "require_meter"
             if cold_id and cold_id == hot_id:
                 errors["base"] = "duplicate_counters"
             if not errors:
-                self._data[CONF_COLD_ID] = cold_id
-                self._data[CONF_HOT_ID]  = hot_id
+                if cold_id:
+                    self._data[CONF_COLD_ID] = cold_id
+                if hot_id:
+                    self._data[CONF_HOT_ID] = hot_id
                 return await self.async_step_sensors()
 
         return self.async_show_form(
@@ -595,7 +597,7 @@ class MosRuWaterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             description_placeholders={
                 "description": (
                     "Счётчики не найдены автоматически. "
-                    "Введите ID вручную (см. mos.ru → ЖКУ → номер прибора) "
+                    "Введите ID вручную для одного или обоих счётчиков (см. mos.ru → ЖКУ → номер прибора) "
                     "или нажмите «Обновить список счётчиков»."
                 ),
             },
@@ -647,7 +649,11 @@ class MosRuWaterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> FlowResult:
         """Выбор HA-сенсоров и дня автоотправки."""
         errors: dict[str, str] = {}
-        primary_ids = {self._data[CONF_COLD_ID], self._data[CONF_HOT_ID]}
+        primary = {
+            entity_key: self._data[id_key]
+            for id_key, entity_key, _ in PRIMARY_METERS.values() if self._data.get(id_key)
+        }
+        primary_ids = set(primary.values())
         fields = _meter_fields({
             counter["id"]: counter for counter in self._counters
             if counter["id"] not in primary_ids
@@ -655,21 +661,24 @@ class MosRuWaterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         bindings = {}
 
         if user_input is not None:
-            primary_entities = {user_input[CONF_COLD_ENTITY], user_input[CONF_HOT_ENTITY]}
-            for field in (CONF_COLD_ENTITY, CONF_HOT_ENTITY):
-                err = _validate_sensor(self.hass, user_input[field])
-                if err:
+            primary_entities = set()
+            for field in primary:
+                entity = user_input.get(field)
+                if not entity:
+                    errors[field] = "required"
+                    continue
+                if entity in primary_entities:
+                    errors["base"] = "duplicate_sensors"
+                primary_entities.add(entity)
+                if err := _validate_sensor(self.hass, entity):
                     errors[field] = err
-
-            if len(primary_entities) != 2:
-                errors["base"] = "duplicate_sensors"
             bindings = _read_meter_sources(
                 self.hass, fields, user_input, errors, used=primary_entities
             )
             if not errors:
                 self._data.update({
                     field: user_input[field]
-                    for field in (CONF_COLD_ENTITY, CONF_HOT_ENTITY, CONF_SUBMIT_DAY)
+                    for field in (*primary, CONF_SUBMIT_DAY)
                 })
                 if bindings:
                     self._data[CONF_EXTRA_METERS] = bindings
@@ -678,12 +687,12 @@ class MosRuWaterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="sensors",
             data_schema=vol.Schema({
-                vol.Required(CONF_COLD_ENTITY): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="sensor")
-                ),
-                vol.Required(CONF_HOT_ENTITY): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="sensor")
-                ),
+                **{
+                    vol.Required(field): selector.EntitySelector(
+                        selector.EntitySelectorConfig(domain="sensor")
+                    )
+                    for field in primary
+                },
                 **_meter_source_schema(fields, bindings),
                 vol.Required(CONF_SUBMIT_DAY, default=20): selector.NumberSelector(
                     selector.NumberSelectorConfig(min=1, max=28, mode="box")
@@ -757,7 +766,7 @@ class MosRuWaterOptionsFlow(config_entries.OptionsFlow):
             coordinator = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id)
             devices = ((coordinator.data or {}).get("available_meters", {})
                        if coordinator is not None else {})
-            primary_ids = {data[CONF_COLD_ID], data[CONF_HOT_ID]}
+            primary_ids = {data.get(id_key) for id_key, _, _ in PRIMARY_METERS.values()}
             available = {
                 meter_id: devices.get(meter_id, {})
                 for meter_id in bindings.keys() | devices.keys()
@@ -772,7 +781,7 @@ class MosRuWaterOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             bindings = _read_meter_sources(
                 self.hass, fields, user_input, errors,
-                used={data[CONF_COLD_ENTITY], data[CONF_HOT_ENTITY]},
+                used={data[entity] for _, entity, _ in PRIMARY_METERS.values() if data.get(entity)},
             )
             if not errors:
                 return self.async_create_entry(
@@ -791,60 +800,46 @@ class MosRuWaterOptionsFlow(config_entries.OptionsFlow):
         errors: dict[str, str] = {}
         data = {**self._entry.data, **self._entry.options}
 
+        primary = [
+            (id_key, entity_key)
+            for id_key, entity_key, _ in PRIMARY_METERS.values() if data.get(id_key)
+        ]
         if user_input is not None:
-            for field in (CONF_COLD_ENTITY, CONF_HOT_ENTITY):
-                err = _validate_sensor(self.hass, user_input[field])
-                if err:
-                    errors[field] = err
-            if not user_input.get(CONF_COLD_ID, "").strip():
-                errors[CONF_COLD_ID] = "required"
-            if not user_input.get(CONF_HOT_ID, "").strip():
-                errors[CONF_HOT_ID] = "required"
-
             bindings = data.get(CONF_EXTRA_METERS, {})
-            cold_id = user_input.get(CONF_COLD_ID, "").strip()
-            hot_id = user_input.get(CONF_HOT_ID, "").strip()
-            if cold_id == hot_id or cold_id in bindings or hot_id in bindings:
-                errors["base"] = "duplicate_counters"
-            cold_entity = user_input[CONF_COLD_ENTITY]
-            hot_entity = user_input[CONF_HOT_ENTITY]
-            if (cold_entity == hot_entity or cold_entity in bindings.values()
-                    or hot_entity in bindings.values()):
-                errors["base"] = "duplicate_sensors"
+            ids = set(bindings)
+            entities = set(bindings.values())
+            settings = {**self._entry.options, CONF_SUBMIT_DAY: user_input[CONF_SUBMIT_DAY]}
+            for id_key, entity_key in primary:
+                meter_id = user_input.get(id_key, "").strip()
+                entity = user_input.get(entity_key)
+                if not meter_id:
+                    errors[id_key] = "required"
+                elif meter_id in ids:
+                    errors["base"] = "duplicate_counters"
+                if not entity:
+                    errors[entity_key] = "required"
+                elif entity in entities:
+                    errors["base"] = "duplicate_sensors"
+                elif err := _validate_sensor(self.hass, entity):
+                    errors[entity_key] = err
+                ids.add(meter_id)
+                entities.add(entity)
+                settings.update({id_key: meter_id, entity_key: entity})
 
             if not errors:
-                return self.async_create_entry(title="", data={
-                    **self._entry.options, **user_input, CONF_COLD_ID: cold_id, CONF_HOT_ID: hot_id,
-                })
+                return self.async_create_entry(title="", data=settings)
 
+        schema = {}
+        for id_key, entity_key in primary:
+            schema[vol.Optional(id_key, default=data[id_key])] = selector.TextSelector(
+                selector.TextSelectorConfig(type=selector.TextSelectorType.TEXT)
+            )
+            schema[vol.Required(entity_key, default=data.get(entity_key, ""))] = selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="sensor")
+            )
+        schema[vol.Required(CONF_SUBMIT_DAY, default=int(data.get(CONF_SUBMIT_DAY, 20)))] = (
+            selector.NumberSelector(selector.NumberSelectorConfig(min=1, max=28, mode="box"))
+        )
         return self.async_show_form(
-            step_id="settings",
-            data_schema=vol.Schema({
-                vol.Optional(
-                    CONF_COLD_ID, default=data.get(CONF_COLD_ID, "")
-                ): selector.TextSelector(
-                    selector.TextSelectorConfig(type=selector.TextSelectorType.TEXT)
-                ),
-                vol.Optional(
-                    CONF_HOT_ID, default=data.get(CONF_HOT_ID, "")
-                ): selector.TextSelector(
-                    selector.TextSelectorConfig(type=selector.TextSelectorType.TEXT)
-                ),
-                vol.Required(
-                    CONF_COLD_ENTITY, default=data.get(CONF_COLD_ENTITY, "")
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="sensor")
-                ),
-                vol.Required(
-                    CONF_HOT_ENTITY, default=data.get(CONF_HOT_ENTITY, "")
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="sensor")
-                ),
-                vol.Required(
-                    CONF_SUBMIT_DAY, default=int(data.get(CONF_SUBMIT_DAY, 20))
-                ): selector.NumberSelector(
-                    selector.NumberSelectorConfig(min=1, max=28, mode="box")
-                ),
-            }),
-            errors=errors,
+            step_id="settings", data_schema=vol.Schema(schema), errors=errors,
         )

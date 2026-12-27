@@ -20,14 +20,15 @@ from .api import (
     MosRuApiError,
     MosRuClient,
     MosRuTemporaryError,
+    MosRuUncertainWriteError,
+    _period_end_of_month,
     normalized_reading,
 )
 from .const import (
     DOMAIN,
     CONF_PAYCODE, CONF_FLAT, CONF_USER_PLACE_ID,
-    CONF_COLD_ID, CONF_HOT_ID,
-    CONF_COLD_ENTITY, CONF_HOT_ENTITY, CONF_EXTRA_METERS, CONF_SUBMIT_DAY,
-    CONF_SESSION_COOKIES,
+    CONF_EXTRA_METERS, CONF_SUBMIT_DAY,
+    CONF_SESSION_COOKIES, PRIMARY_METERS,
     UPDATE_INTERVAL_MINUTES,
     ED_SESSION_REFRESH_SECONDS,
 )
@@ -40,7 +41,6 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self._entry = entry
-        self._submitted_month: str | None = None
         self._client: MosRuClient | None = None
         # Authorization ed.mos.ru expires after one hour independently of acst.
         self._ed_authorized_at: float | None = None
@@ -56,8 +56,39 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             update_interval=timedelta(minutes=UPDATE_INTERVAL_MINUTES),
         )
 
-    def _current_month(self) -> str:
-        return datetime.now().strftime("%Y-%m")
+    def _submission_scope(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        """Зафиксировать привязки на момент операции для восстановления по ID."""
+        return {
+            "place": str(cfg.get(CONF_USER_PLACE_ID) or ""),
+            "meters": {
+                **{label: cfg[id_key] for id_key, _, label in PRIMARY_METERS.values()
+                   if cfg.get(id_key)},
+                **{f"ID {key}": key for key in cfg.get(CONF_EXTRA_METERS, {})},
+            },
+        }
+
+    def _saved_submission(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        saved = cfg.get("last_submission") or {}
+        scope = saved.get("scope") or {}
+        if scope.get("place") != str(cfg.get(CONF_USER_PLACE_ID) or ""):
+            return {}
+        return saved
+
+    @staticmethod
+    def _confirmed_ids(saved: dict[str, Any], period: str) -> set[str]:
+        if saved.get("period") != period:
+            return set()
+        # В старых записях есть только соответствие меток и ID на момент отправки.
+        confirmed = set(saved.get("confirmed_ids", ()))
+        for label, meter_id in saved["scope"]["meters"].items():
+            operation = saved.get("operation_results", {}).get(label, {})
+            stage = operation.get("stage")
+            if stage in ("submitted", "already_submitted"):
+                confirmed.add(meter_id)
+            elif stage in ("delete_unknown", "send_unknown_after_delete", "send_rejected_after_delete"):
+                # После удаления прежнее подтверждение устарело, в том числе в старых записях.
+                confirmed.discard(meter_id)
+        return confirmed
 
     def _get_effective_config(self) -> dict[str, Any]:
         data = dict(self._entry.data)
@@ -151,17 +182,62 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             data={**self._entry.data, CONF_SESSION_COOKIES: new_cookies},
         )
 
-    def _persist_operation_guard(self, result: dict[str, Any]) -> None:
-        """Persist an uncertain mutation so restarting HA cannot retry it automatically."""
+    @staticmethod
+    def _already_submitted(info: dict[str, Any], meter_id: str, period: str, confirmed: set[str]) -> bool:
+        return info.get("reading_period") == period or meter_id in confirmed
+
+    def _persist_operation_guard(self, result: dict[str, Any], *, confirmed_retry: bool = False) -> None:
+        """Сохранять подтверждённые операции и неопределённые исходы между запусками."""
         data = dict(self._entry.data)
-        if result.get('last_status') == 'partial':
-            data['submission_blocked_month'] = self._current_month()
-            data['last_operation'] = result.get('operation_results', {})
-        else:
-            data.pop('submission_blocked_month', None)
-            data.pop('last_operation', None)
+        cfg = self._get_effective_config()
+        previous = self._saved_submission(cfg)
+        period = result["submission_period"]
+        if (result.get("last_status") == "already_submitted"
+                and previous.get("period") == period
+                and previous.get("last_status") in ("success", "partial")
+                and not confirmed_retry):
+            return
+        scope = self._submission_scope(cfg)
+        saved = {
+            "scope": scope,
+            "period": period,
+            "last_status": result["last_status"],
+            "operation_results": result.get("operation_results", {}),
+            "confirmed_ids": self._confirmed_ids(previous, period),
+        }
+        # Сохранить подтверждения даже для временно отвязанных приборов.
+        saved["confirmed_ids"] = sorted(self._confirmed_ids(saved, period))
+        previous_meters = previous.get("scope", {}).get("meters", {})
+        for kind, (_, _, label) in PRIMARY_METERS.items():
+            key = f"last_{kind}"
+            if key in result:
+                saved[key] = result[key]
+            elif key in previous and previous_meters.get(label) == scope["meters"].get(label):
+                saved[key] = previous[key]
+        submitted_at = result.get("last_submitted_at", previous.get("last_submitted_at"))
+        if submitted_at is not None:
+            saved["last_submitted_at"] = (
+                submitted_at.isoformat() if isinstance(submitted_at, datetime) else submitted_at
+            )
+        data["last_submission"] = saved
+        # Старые записи хранили только блокировку частичной отправки.
+        data.pop('submission_blocked_month', None)
+        data.pop('last_operation', None)
         if data != self._entry.data:
             self.hass.config_entries.async_update_entry(self._entry, data=data)
+
+    @staticmethod
+    def _update_availability(result: dict[str, Any]) -> None:
+        """Обновить сенсор сразу после отправки, не дожидаясь нового опроса."""
+        for label, operation in result["operation_results"].items():
+            if operation["stage"] not in ("submitted", "already_submitted"):
+                continue
+            if label == "холодная":
+                result["cold_readonly"] = True
+            elif label == "горячая":
+                result["hot_readonly"] = True
+            else:
+                result.setdefault("extra_readonly", {})[label.removeprefix("ID ")] = True
 
     def _read_sensor(self, entity_id: str) -> float:
         state = self.hass.states.get(entity_id)
@@ -194,15 +270,16 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         cfg = self._get_effective_config()
         client, user_place_id = self._prepare_client()
 
+        expected_ids = set(self._submission_scope(cfg)["meters"].values())
         try:
             try:
-                device_map = client.get_device_info(user_place_id)
+                device_map = client.get_device_info(user_place_id, expected_ids=expected_ids)
             except MosRuAuthError:
                 # Reading is safe to repeat; never retry PUT/DELETE this way.
                 _LOGGER.info("Сессия ed.mos.ru отклонена; восстанавливаем перед повторным чтением")
                 self._ed_authorized_at = None
                 client, user_place_id = self._prepare_client()
-                device_map = client.get_device_info(user_place_id)
+                device_map = client.get_device_info(user_place_id, expected_ids=expected_ids)
         except MosRuAuthError as err:
             self._invalidate_client()
             raise ConfigEntryAuthFailed(str(err)) from err
@@ -211,34 +288,46 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except MosRuApiError as err:
             raise UpdateFailed(f"Ошибка получения статуса: {err}") from err
 
-        cold_info = device_map.get(cfg.get(CONF_COLD_ID, ""), {})
-        hot_info  = device_map.get(cfg.get(CONF_HOT_ID, ""), {})
+        period = _period_end_of_month(dt_util.now().date())
+        saved = self._saved_submission(cfg)
+        confirmed = self._confirmed_ids(saved, period)
 
-        return {
-            "available_meters":       device_map,
+        def unavailable(meter_id: str) -> bool:
+            info = device_map.get(meter_id, {})
+            return info.get("readonly", True) or self._already_submitted(info, meter_id, period, confirmed)
+
+        result = {
+            "available_meters": device_map,
             "extra_readonly": {
-                meter_id: device_map.get(meter_id, {}).get("readonly", True)
+                meter_id: unavailable(meter_id)
                 for meter_id in cfg.get(CONF_EXTRA_METERS, {})
             },
-            "cold_current":           cold_info.get("current_reading"),
-            "hot_current":            hot_info.get("current_reading"),
-            "cold_readonly":          cold_info.get("readonly", True),
-            "hot_readonly":           hot_info.get("readonly", True),
-            "cold_inspection_date":   cold_info.get("inspection_date"),
-            "hot_inspection_date":    hot_info.get("inspection_date"),
-            "cold_inspection_status": cold_info.get("inspection_status", ""),
-            "hot_inspection_status":  hot_info.get("inspection_status", ""),
-            "cold_reading_period":    cold_info.get("reading_period"),
-            "hot_reading_period":     hot_info.get("reading_period"),
-            "cold_number":            cold_info.get("number"),
-            "hot_number":             hot_info.get("number"),
         }
+        for kind, (id_key, _, _) in PRIMARY_METERS.items():
+            if not (meter_id := cfg.get(id_key)):
+                continue
+            info = device_map.get(meter_id, {})
+            result.update({
+                f"{kind}_current": info.get("current_reading"),
+                f"{kind}_readonly": unavailable(meter_id),
+                f"{kind}_inspection_date": info.get("inspection_date"),
+                f"{kind}_inspection_status": info.get("inspection_status", ""),
+                f"{kind}_reading_period": info.get("reading_period"),
+                f"{kind}_number": info.get("number"),
+            })
+        return result
 
     async def async_submit_now(self) -> dict[str, Any]:
         """Отправить показания прямо сейчас (вызывается из button.py)."""
         return await self._async_manual_submit(replace=False)
 
-    async def _async_manual_submit(self, *, replace: bool) -> dict[str, Any]:
+    async def async_retry_readings(self) -> dict[str, Any]:
+        """Повторить обычную отправку после явного подтверждения проверки портала."""
+        return await self._async_manual_submit(replace=False, confirmed_retry=True)
+
+    async def _async_manual_submit(
+        self, *, replace: bool, confirmed_retry: bool = False,
+    ) -> dict[str, Any]:
         last = max(self._last_write_at, getattr(self, '_last_manual_at', float('-inf')))
         if self._manual_pending or self._io_lock.locked() or time.monotonic() - last < 60:
             raise UpdateFailed('Операция уже выполняется или недавно выполнялась; попробуйте позже')
@@ -246,10 +335,11 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_manual_at = time.monotonic()
         try:
             result = await self.hass.async_add_executor_job(
-                functools.partial(self._submit, replace=replace))
-            self._persist_cookies()
+                functools.partial(self._submit, replace=replace, confirmed_retry=confirmed_retry))
             self._persist_user_place_id()
-            self._persist_operation_guard(result)
+            self._persist_operation_guard(result, confirmed_retry=confirmed_retry)
+            self._persist_cookies()
+            self._update_availability(result)
             return result
         except ConfigEntryAuthFailed as err:
             if getattr(err, "operation_result", None):
@@ -268,7 +358,7 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         return await self._async_manual_submit(replace=True)
 
-    def _submit(self, *, replace: bool = False) -> dict[str, Any]:
+    def _submit(self, *, replace: bool = False, confirmed_retry: bool = False) -> dict[str, Any]:
         """Serialize reads/writes on the Session and reject overlapping mutations."""
         if not self._io_lock.acquire(blocking=False):
             raise UpdateFailed('Операция с mos.ru уже выполняется')
@@ -276,11 +366,11 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if time.monotonic() - self._last_write_at < 60:
                 raise UpdateFailed('Подождите минуту перед повторной отправкой')
             self._last_write_at = time.monotonic()
-            return self._submit_unlocked(replace=replace)
+            return self._submit_unlocked(replace=replace, confirmed_retry=confirmed_retry)
         finally:
             self._io_lock.release()
 
-    def _submit_unlocked(self, *, replace: bool = False) -> dict[str, Any]:
+    def _submit_unlocked(self, *, replace: bool = False, confirmed_retry: bool = False) -> dict[str, Any]:
         """Отправить показания на ed.mos.ru.
 
         replace=True — сначала удалить последнее показание, чтобы перезаписать
@@ -289,10 +379,15 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         cfg = self._get_effective_config()
         extra_meters = cfg.get(CONF_EXTRA_METERS, {})
-        bindings = [
-            (cfg[CONF_COLD_ID], cfg[CONF_COLD_ENTITY], "холодная"),
-            (cfg[CONF_HOT_ID], cfg[CONF_HOT_ENTITY], "горячая"),
-        ]
+        bindings = []
+        for id_key, entity_key, label in PRIMARY_METERS.values():
+            meter_id, entity = cfg.get(id_key), cfg.get(entity_key)
+            if bool(meter_id) != bool(entity):
+                raise UpdateFailed("Для счётчика нужны ID и сенсор показаний")
+            if meter_id:
+                bindings.append((meter_id, entity, label))
+        if not bindings:
+            raise UpdateFailed("Настройте хотя бы один счётчик воды")
         bindings.extend(
             (meter_id, entity_id, f"ID {meter_id}")
             for meter_id, entity_id in extra_meters.items()
@@ -300,6 +395,18 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if (len({meter_id for meter_id, _, _ in bindings}) != len(bindings)
                 or len({entity_id for _, entity_id, _ in bindings}) != len(bindings)):
             raise UpdateFailed("Для каждого счётчика нужен отдельный сенсор и уникальный ID")
+        period = _period_end_of_month(dt_util.now().date())
+        saved = self._saved_submission(cfg)
+        confirmed = self._confirmed_ids(saved, period)
+        partial = saved.get("period") == period and saved.get("last_status") == "partial"
+        legacy_partial = cfg.get("submission_blocked_month") == period[:7]
+        if confirmed_retry and not (partial or legacy_partial):
+            raise UpdateFailed("Нет частичной отправки за текущий расчётный период")
+        if partial or legacy_partial:
+            if not confirmed_retry or replace:
+                raise UpdateFailed("Проверьте портал и подтвердите повтор через mosru_water.retry_readings")
+            if partial and saved["scope"] != self._submission_scope(cfg):
+                raise UpdateFailed("После частичной отправки изменились привязки. Проверьте показания на портале")
         readings = [
             (meter_id, normalized_reading(self._read_sensor(entity_id)), label)
             for meter_id, entity_id, label in bindings
@@ -313,14 +420,16 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._invalidate_client()
             raise ConfigEntryAuthFailed('Сессия портала истекла') from err
         closed_current = set()
-        for counter_id, value, _ in readings:
+        for counter_id, value, label in readings:
             info = device_map.get(counter_id)
             if not info:
                 raise UpdateFailed('Счётчик не найден в выбранной квартире')
+            if info.get("fallback"):
+                raise UpdateFailed("Доступно только резервное чтение. Отправка и замена приостановлены")
+            if not replace and self._already_submitted(info, counter_id, period, confirmed):
+                closed_current.add(counter_id)
+                continue
             if info.get('readonly', True):
-                if not replace and str(info.get('reading_period', ''))[:7] == self._current_month():
-                    closed_current.add(counter_id)
-                    continue
                 raise UpdateFailed('Портал не разрешает изменение показаний этого счётчика')
             previous = info.get('current_reading')
             try:
@@ -330,13 +439,13 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 raise UpdateFailed('Не удалось проверить предыдущее показание портала') from err
             if value < previous or value - previous > 100:
                 raise UpdateFailed('Показание уменьшилось или выросло более чем на 100 м³; проверьте его на портале')
-            if replace and str(info.get('reading_period', ''))[:7] != self._current_month():
+            if replace and info.get('reading_period') != period:
                 raise UpdateFailed('Можно заменять только показания текущего месяца')
 
         already: list[str] = []
         outcomes: dict[str, Any] = {}
 
-        def submit_one(counter_id: str, value: float, label: str) -> dict[str, Any] | None:
+        def submit_one(counter_id: str, value: int, label: str) -> dict[str, Any] | None:
             if counter_id in closed_current:
                 already.append(label)
                 outcomes[label] = {'stage': 'already_submitted'}
@@ -352,17 +461,21 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 try:
                     client.remove_last_indication(user_place_id, counter_id)
                 except (MosRuAuthError, MosRuApiError) as err:
-                    if not isinstance(err, MosRuTemporaryError):
+                    if not isinstance(err, (MosRuTemporaryError, MosRuUncertainWriteError)):
                         outcomes[label]["stage"] = "delete_rejected"
                     raise
                 outcomes[label]['stage'] = 'send_unknown_after_delete'
             else:
                 outcomes[label] = {'stage': 'send_unknown', 'value': value}
             try:
-                response = client.send_reading(user_place_id, counter_id, value)
+                response = client.send_reading(user_place_id, counter_id, value, period=period)
                 outcomes[label]['stage'] = 'submitted'
                 return response
             except MosRuAlreadySubmittedError:
+                if replace:
+                    # DELETE уже подтверждён, а новое значение не принято.
+                    outcomes[label]["stage"] = "send_rejected_after_delete"
+                    raise
                 # Портал не перезаписывает показание за период: это не сбой,
                 # а сигнал «уже сдано». Перезапись — отдельной командой.
                 _LOGGER.info("%s: показание за период уже внесено на портале", label)
@@ -370,7 +483,7 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 outcomes[label]['stage'] = 'already_submitted'
                 return None
             except (MosRuAuthError, MosRuApiError) as err:
-                if not isinstance(err, MosRuTemporaryError):
+                if not isinstance(err, (MosRuTemporaryError, MosRuUncertainWriteError)):
                     outcomes[label]["stage"] = "send_rejected_after_delete" if replace else "send_rejected"
                 raise
 
@@ -396,11 +509,11 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.error('Запись показаний завершилась частично или с неопределённым результатом')
             if isinstance(err, MosRuAuthError):
                 self._invalidate_client()
-            self._submitted_month = self._current_month()
-            partial = {'last_status': 'partial', 'operation_results': outcomes}
-            for label, key in (('холодная', 'last_cold'), ('горячая', 'last_hot')):
+            partial = {'last_status': 'partial', 'operation_results': outcomes,
+                       'submission_period': period}
+            for kind, (_, _, label) in PRIMARY_METERS.items():
                 if outcomes.get(label, {}).get('stage') == 'submitted':
-                    partial[key] = outcomes[label]['value']
+                    partial[f"last_{kind}"] = outcomes[label]['value']
                     partial['last_submitted_at'] = dt_util.now()
             if isinstance(err, MosRuAuthError):
                 auth_failure = ConfigEntryAuthFailed("Сессия портала истекла после частичной записи")
@@ -408,12 +521,12 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 raise auth_failure from err
             return partial
 
-        self._submitted_month = self._current_month()
         all_already_submitted = len(already) == len(readings)
         result = {
+            "submission_period": period,
             "last_status": "already_submitted" if all_already_submitted else "success",
-            "cold_response": responses["холодная"],
-            "hot_response": responses["горячая"],
+            **{f"{kind}_response": responses[label]
+               for kind, (_, _, label) in PRIMARY_METERS.items() if label in responses},
             "operation_results": outcomes,
         }
         if all_already_submitted:
@@ -421,9 +534,9 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             _LOGGER.info("Отправлены показания %d счётчиков", len(readings) - len(already))
             result["last_submitted_at"] = dt_util.now()
-        for label, key in (("холодная", "last_cold"), ("горячая", "last_hot")):
-            if outcomes[label]["stage"] == "submitted":
-                result[key] = outcomes[label]["value"]
+        for kind, (_, _, label) in PRIMARY_METERS.items():
+            if outcomes.get(label, {}).get("stage") == "submitted":
+                result[f"last_{kind}"] = outcomes[label]["value"]
         return result
 
     async def _async_update_data(self) -> dict[str, Any]:
@@ -449,32 +562,49 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._persist_cookies()
         self._persist_user_place_id()
 
-        prev = self.data or {}
-        result: dict[str, Any] = {}
-        for key in ("last_cold", "last_hot", "last_status", "last_submitted_at", "operation_results"):
-            if key in prev:
-                result[key] = prev[key]
-        result.update(device_data)
-
         cfg = self._get_effective_config()
-        submit_day = int(cfg.get(CONF_SUBMIT_DAY, 20))
-        blocked = cfg.get('submission_blocked_month') == self._current_month()
-        if blocked:
+        now = dt_util.now()
+        period = _period_end_of_month(now.date())
+        saved = self._saved_submission(cfg)
+        result = dict(device_data)
+        scope = self._submission_scope(cfg)
+        if "last_submitted_at" in saved:
+            result["last_submitted_at"] = saved["last_submitted_at"]
+        previous_meters = saved.get("scope", {}).get("meters", {})
+        for kind, (_, _, label) in PRIMARY_METERS.items():
+            key = f"last_{kind}"
+            if key in saved and previous_meters.get(label) == scope["meters"].get(label):
+                result[key] = saved[key]
+        if saved.get("period") == period and (
+                saved["last_status"] == "partial" or saved["scope"] == scope):
+            result["last_status"] = saved["last_status"]
+            result["operation_results"] = saved["operation_results"]
+        elif cfg.get('submission_blocked_month') == period[:7]:
             result['last_status'] = 'partial'
             result['operation_results'] = cfg.get('last_operation', {})
-        if (
-            datetime.now().day == submit_day
-            and self._submitted_month != self._current_month()
-            and not blocked
-        ):
+
+        if "last_status" not in result:
+            meters = device_data["available_meters"]
+            targets = scope["meters"]
+            confirmed = self._confirmed_ids(saved, period)
+            if targets and all(self._already_submitted(meters.get(key, {}), key, period, confirmed)
+                               for key in targets.values()):
+                result["last_status"] = "already_submitted"
+                result["operation_results"] = {
+                    label: {"stage": "already_submitted"} for label in targets
+                }
+
+        submit_day = int(cfg.get(CONF_SUBMIT_DAY, 20))
+        fallback = any(info.get("fallback") for info in device_data["available_meters"].values())
+        if now.day == submit_day and "last_status" not in result and not fallback:
             try:
                 submit_result = await self.hass.async_add_executor_job(self._submit)
-                self._persist_cookies()
                 self._persist_operation_guard(submit_result)
+                self._persist_cookies()
                 result.update(submit_result)
+                self._update_availability(result)
             except MosRuTemporaryError as err:
-                # _submitted_month не выставлен — попробуем снова через час,
-                # пока день отправки не закончился.
+                # До начала записи произошёл временный сбой. Повторим при следующем опросе.
                 _LOGGER.warning(
                     "mos.ru временно недоступен, отправка показаний отложена: %s", err
                 )

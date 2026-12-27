@@ -122,6 +122,24 @@ class AdditionalMeterOptionsTest(unittest.IsolatedAsyncioTestCase):
                          {field: "duplicate_sensors"})
         self.flow.async_create_entry.assert_not_called()
 
+    async def test_single_meter_settings_and_additional_meters(self):
+        for kind in ("cold", "hot"):
+            with self.subTest(kind=kind):
+                self.entry.data = {kind + "_counter_id": "1", kind + "_entity": "sensor.one"}
+                self.entry.options = {"submit_day": 18}
+                self.flow._additional_meter_fields = None
+                await self.flow.async_step_settings()
+                schema = self.flow.async_show_form.call_args.kwargs["data_schema"]
+                self.assertEqual(set(schema), {*self.entry.data, "submit_day"})
+                await self.flow.async_step_settings({**self.entry.data, "submit_day": 19})
+                self.assertEqual(self.flow.async_create_entry.call_args.kwargs["data"],
+                                 {**self.entry.data, "submit_day": 19})
+                await self.flow.async_step_additional_meters()
+                self.assertNotIn("— · 1 (ID 1)", self.flow.async_show_form.call_args.kwargs["data_schema"])
+                await self.flow.async_step_additional_meters({"— · 2 (ID 2)": "sensor.one"})
+                self.assertEqual(self.flow.async_show_form.call_args.kwargs["errors"],
+                                 {"— · 2 (ID 2)": "duplicate_sensors"})
+
     async def test_editing_primary_settings_preserves_additional_meters(self):
         extra = {"3": "sensor.three"}
         self.entry.options["extra_meters"] = extra

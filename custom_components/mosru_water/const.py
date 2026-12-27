@@ -14,6 +14,11 @@ CONF_EXTRA_METERS    = "extra_meters"
 CONF_SUBMIT_DAY      = "submit_day"
 CONF_SESSION_COOKIES = "session_cookies"
 
+PRIMARY_METERS = {
+    "cold": (CONF_COLD_ID, CONF_COLD_ENTITY, "холодная"),
+    "hot": (CONF_HOT_ID, CONF_HOT_ENTITY, "горячая"),
+}
+
 UNIT_M3               = "m³"
 UPDATE_INTERVAL_MINUTES = 45
 ED_SESSION_REFRESH_SECONDS = 40 * 60

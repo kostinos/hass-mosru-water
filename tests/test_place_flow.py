@@ -229,6 +229,32 @@ class DiscoverStepTest(FlowTestBase):
         self.flow.async_show_form.assert_not_called()
         self.flow.async_step_sensors.assert_awaited_once()
 
+    async def test_single_meter_needs_only_its_own_sensor(self):
+        del self.flow.async_step_sensors
+        self.flow.async_create_entry = Mock()
+        for meter, kind in [(_COLD, "cold"), (_HOT, "hot")]:
+            with self.subTest(kind=kind):
+                self.flow._data = dict(_PLACE_A)
+                self.flow._counters_fetched = False
+                self.flow._client.get_counters.return_value = [meter]
+                await self.flow.async_step_discover()
+                self.assertEqual(self.form_kwargs()["step_id"], "sensors")
+                self.assertEqual(set(self.form_kwargs()["data_schema"]), {kind + "_entity", "submit_day"})
+                await self.flow.async_step_sensors({kind + "_entity": "sensor.water", "submit_day": 20})
+                saved = self.flow.async_create_entry.call_args.kwargs["data"]
+                self.assertEqual(saved, {**_PLACE_A, kind + "_counter_id": meter["id"],
+                                         kind + "_entity": "sensor.water", "submit_day": 20})
+
+    async def test_manual_single_id_and_empty_submission(self):
+        self.flow._counters_fetched = True
+        await self.flow.async_step_discover({})
+        self.assertEqual(self.form_kwargs()["errors"], {"base": "require_meter"})
+        for kind in ("cold", "hot"):
+            with self.subTest(kind=kind):
+                self.flow._data = dict(_PLACE_A)
+                await self.flow.async_step_discover({kind + "_counter_id": " 12 "})
+                self.assertEqual(self.flow._data, {**_PLACE_A, kind + "_counter_id": "12"})
+
     async def test_unknown_type_keeps_manual_selection(self):
         cold2 = {"id": "3", "name": "14-000001", "type": "ХВС"}
         unknown = {"id": "4", "name": "UNKNOWN", "type": ""}

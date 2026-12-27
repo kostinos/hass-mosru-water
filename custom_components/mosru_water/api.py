@@ -7,7 +7,7 @@ import math
 import re
 import time
 import urllib.parse
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
 
 import requests
@@ -173,12 +173,10 @@ class MosRuSession(requests.Session):
 
 
 def _period_end_of_month(today: date | None = None) -> str:
-    """Последний день текущего месяца в формате YYYY-MM-DD.
-
-    ed.mos.ru привязывает показание к расчётному периоду, а не к дате отправки:
-    в запросе всегда стоит конец месяца (например 2026-08-31).
-    """
+    """С 1-го по 3-е число портал принимает показания за предыдущий месяц."""
     day = today or date.today()
+    if day.day <= 3:
+        day = day.replace(day=1) - timedelta(days=1)
     last = calendar.monthrange(day.year, day.month)[1]
     return day.replace(day=last).isoformat()
 
@@ -281,6 +279,10 @@ class MosRuTemporaryError(MosRuApiError):
     """Сервис mos.ru временно недоступен — имеет смысл повторить позже."""
 
 
+class MosRuUncertainWriteError(MosRuApiError):
+    """Запрос мог изменить показания, но портал не подтвердил результат."""
+
+
 class MosRuAlreadySubmittedError(MosRuApiError):
     """Показание за этот период уже внесено на портале.
 
@@ -291,7 +293,7 @@ class MosRuAlreadySubmittedError(MosRuApiError):
     """
 
 
-def _parse_api_response(resp: requests.Response) -> dict:
+def _parse_api_response(resp: requests.Response, *, write: bool = False) -> dict:
     """Проверить HTTP-ответ API и вернуть распарсенный JSON.
 
     Raises:
@@ -309,8 +311,12 @@ def _parse_api_response(resp: requests.Response) -> dict:
     try:
         data = resp.json()
     except ValueError as err:
+        if write and resp.ok:
+            raise MosRuUncertainWriteError("Не удалось прочитать ответ на запись") from err
         raise MosRuApiError("Неожиданный формат ответа") from err
     if not isinstance(data, dict):
+        if write and resp.ok:
+            raise MosRuUncertainWriteError("Неизвестный формат ответа на запись")
         raise MosRuApiError('Неожиданный формат ответа')
 
     code = str(data.get("code", "")).lower()
@@ -320,8 +326,11 @@ def _parse_api_response(resp: requests.Response) -> dict:
         )
     # ed.mos.ru сообщает об ошибке в поле "error" строкой, а не флагом.
     err_text = data.get("error") if isinstance(data.get("error"), str) else None
-    if err_text and "уже внесено" in err_text:
+    if (resp.status_code == 400 and err_text
+            and err_text.strip().removesuffix(".") == "Показание за данный период уже внесено"):
         raise MosRuAlreadySubmittedError('Показание за период уже внесено')
+    if write and resp.ok and (err_text or data.get("error")):
+        raise MosRuUncertainWriteError("Получена ошибка без подтверждения результата записи")
     # Прочие HTTP-ошибки (404 на неверный эндпоинт, 400 на плохой payload и т.п.).
     # Проверяем после разбора JSON, чтобы включить в сообщение текст от сервера.
     if not resp.ok:
@@ -790,7 +799,7 @@ class MosRuClient:
                 last_err = MosRuTemporaryError("Сетевая ошибка mos.ru")
                 continue
             try:
-                return _parse_api_response(resp)
+                return _parse_api_response(resp, write=method in ("PUT", "DELETE"))
             except MosRuTemporaryError as err:
                 last_err = err
         raise last_err
@@ -934,43 +943,140 @@ class MosRuClient:
 
     def get_counters(self, user_place_id: str) -> list[dict]:
         """Список счётчиков воды для мастера настройки."""
-        result: list[dict] = []
-        for place in self._counters_payload(user_place_id):
-            for c in place.get("activeCounters") or []:
-                counter_id = str(c.get("counterId") or "")
-                if not counter_id:
-                    continue
-                result.append({
-                    "id":   counter_id,
-                    "name": c.get("num", ""),
-                    "type": c.get("typeName", ""),   # ХВС / ГВС
-                })
-        return result
+        return [
+            {"id": meter_id, "name": info["number"], "type": info["type"]}
+            for meter_id, info in self.get_device_info(user_place_id).items()
+        ]
 
-    def get_device_info(self, user_place_id: str) -> dict[str, dict]:
-        """Текущий статус счётчиков: показания, поверка, доступность отправки.
+    def get_device_info(
+        self, user_place_id: str, *, expected_ids: set[str] | None = None,
+    ) -> dict[str, dict]:
+        """Сверить список с привязками HA, если они уже известны."""
+        try:
+            meters = self._primary_device_info(user_place_id)
+            if expected_ids and not expected_ids.issubset(meters):
+                raise MosRuApiError("В основном ответе отсутствуют настроенные счётчики")
+            return meters
+        except MosRuAuthError:
+            raise  # Координатор обновит сессию и повторит чтение.
+        except MosRuApiError:
+            return self._water_information(user_place_id)
 
-        Returns: {counter_id: {type, number, current_reading, reading_period,
-                               readonly, inspection_date, inspection_status}}
-        """
+    @staticmethod
+    def _counter_identity(counter: dict, seen: dict) -> str:
+        """Проверить идентификатор и текстовые поля до добавления в список."""
+        raw = counter.get("counterId")
+        if type(raw) not in (int, str) or not raw or not str(raw).strip() or str(raw) in seen:
+            raise MosRuApiError("Некорректный или повторный ID счётчика")
+        for field in ("num", "typeName", "checkupStatus"):
+            value = counter.get(field)
+            if value is not None and (
+                    not isinstance(value, str) or re.search(r"<\s*/?\s*[a-zA-Z][^>]*>", value)
+            ):
+                raise MosRuApiError("Некорректное текстовое поле счётчика")
+        return str(raw)
+
+    @staticmethod
+    def _check_reading(value: object) -> None:
+        if value is not None and (type(value) not in (int, float)
+                                  or not 0 <= value <= 1_000_000_000):
+            raise MosRuApiError("Некорректное показание счётчика воды")
+
+    def _primary_device_info(self, user_place_id: str) -> dict[str, dict]:
         result: dict[str, dict] = {}
-        for place in self._counters_payload(user_place_id):
-            for c in place.get("activeCounters") or []:
-                counter_id = str(c.get("counterId") or "")
-                if not counter_id or counter_id in result:
-                    continue
-                last = c.get("lastIndication") or {}
+        places = self._counters_payload(user_place_id)
+        found = False
+        for place in places:
+            if not isinstance(place, dict):
+                raise MosRuApiError("Неожиданный формат списка квартир")
+            if str(place.get("userPlaceId")) != str(user_place_id):
+                continue
+            found = True
+            counters = place.get("activeCounters")
+            if not isinstance(counters, list):
+                raise MosRuApiError("Неожиданный формат списка счётчиков")
+            for c in counters:
+                if not isinstance(c, dict):
+                    raise MosRuApiError("Неожиданный формат счётчика")
+                counter_id = self._counter_identity(c, result)
+                last = c.get("lastIndication")
+                if last is None:
+                    last = {}
+                if not isinstance(last, dict):
+                    raise MosRuApiError("Неожиданный формат показания")
+                self._check_reading(last.get("indication"))
+                period = last.get("period")
+                try:
+                    valid_period = (
+                        isinstance(period, str) and date.fromisoformat(period).isoformat() == period
+                    )
+                except ValueError:
+                    valid_period = False
                 result[counter_id] = {
                     "type":              c.get("typeName", ""),
                     "number":            c.get("num", ""),
                     "current_reading":   last.get("indication"),
-                    "reading_period":    last.get("period"),
-                    # enableTransfer=False — портал сейчас не принимает показания
-                    "readonly":          not c.get("enableTransfer", True),
+                    "reading_period":    period if valid_period else None,
+                    "readonly":          c.get("enableTransfer") is not True or not valid_period,
                     "inspection_date":   c.get("checkUpDate"),
                     "inspection_status": c.get("checkupStatus", ""),
                 }
+        if places and not found:
+            raise MosRuApiError("В ответе нет выбранной квартиры")
         return result
+
+    def _water_information(self, user_place_id: str) -> dict[str, dict]:
+        """Резервное чтение. Для записи нужна проверка по основному API."""
+        response = self._request_json(
+            "GET",
+            f"{_ED_COUNTERS}/getWaterInformation",
+            params={"userPlaceId": user_place_id},
+            headers=_XHR_HEADERS,
+            retries=_RETRY_ATTEMPTS,
+        )
+        data = response.get("data")
+        if (not isinstance(data, dict) or str(data.get("userPlaceId")) != str(user_place_id)
+                or not isinstance(data.get("counters"), list)):
+            raise MosRuApiError("Неожиданный ответ getWaterInformation")
+        result = {}
+        for counter in data["counters"]:
+            if not isinstance(counter, dict) or not isinstance(counter.get("isActive"), bool):
+                raise MosRuApiError("Неожиданный формат счётчика воды")
+            if not counter["isActive"]:
+                continue
+            counter_id = self._counter_identity(counter, result)
+            current = counter.get("currentPeriodValue")
+            previous = counter.get("lastPeriodValue")
+            self._check_reading(current)
+            self._check_reading(previous)
+            # lastPeriod относится к lastPeriodValue. Для другого значения
+            # текущего периода в ответе нет однозначной даты.
+            period = counter.get("lastPeriod") if current is None or current == previous else None
+            result[counter_id] = {
+                "type": counter.get("typeName", ""),
+                "number": counter.get("num", ""),
+                "current_reading": current if current is not None else previous,
+                "reading_period": period,
+                "readonly": True,
+                "inspection_date": counter.get("checkUpDate"),
+                "inspection_status": "",
+                "fallback": True,
+            }
+        return result
+
+    @staticmethod
+    def _confirm_write(data: dict, counter_id: str, rejection: str) -> dict:
+        """Только явный логический результат подтверждает успех или отказ."""
+        payload = data.get("data")
+        result = payload.get("result") if isinstance(payload, dict) else None
+        if (isinstance(payload, dict) and "counterId" in payload
+                and str(payload["counterId"]) != str(counter_id)):
+            raise MosRuUncertainWriteError("Ответ относится к другому счётчику")
+        if result is False:
+            raise MosRuApiError(rejection)
+        if result is not True:
+            raise MosRuUncertainWriteError("Портал не подтвердил результат записи")
+        return data
 
     def send_reading(
         self,
@@ -982,14 +1088,13 @@ class MosRuClient:
         """Передать показание счётчика (в м³).
 
         period — конец расчётного месяца (YYYY-MM-DD), как ждёт портал; по
-        умолчанию последний день текущего месяца.
+        умолчанию вычисляется по правилам формы портала.
         Значение уходит целым числом: портал принимает только целые м³.
 
         Raises:
             MosRuAlreadySubmittedError: за этот период показание уже внесено.
         """
-        # Без ретраев: повтор может создать дубль. Временный сбой поднимается
-        # наружу, отправку повторит координатор.
+        # Повтор без проверки портала может создать дубль.
         data = self._request_json(
             "PUT",
             f"{_ED_COUNTERS}/addIndications/",
@@ -1001,9 +1106,7 @@ class MosRuClient:
             },
             headers=_XHR_HEADERS,
         )
-        if not (data.get("data") or {}).get("result"):
-            raise MosRuApiError('Показание не принято')
-        return data
+        return self._confirm_write(data, counter_id, 'Показание не принято')
 
     def remove_last_indication(self, user_place_id: str, counter_id: str) -> dict:
         """Удалить последнее показание счётчика на портале.
@@ -1021,6 +1124,4 @@ class MosRuClient:
             params={"counterId": counter_id, "userPlaceId": user_place_id},
             headers=_XHR_HEADERS,
         )
-        if not (data.get("data") or {}).get("result"):
-            raise MosRuApiError('Показание не удалено')
-        return data
+        return self._confirm_write(data, counter_id, 'Показание не удалено')
