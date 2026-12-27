@@ -557,6 +557,73 @@ class ReadingSafetyTests(unittest.TestCase):
         self.assertEqual(restored["last_status"], "already_submitted")
         self.assert_no_writes()
 
+    def restart_after_failed_replacement(self, stage="send_unknown_after_delete"):
+        _, saved = self.poll_after_restart(self.config)
+        self.assertEqual(saved["last_submission"]["confirmed_ids"], ["cold", "hot"])
+        self.set_current_period()
+        self.coordinator._entry = SimpleNamespace(data=saved, options={})
+        self.coordinator._get_effective_config.side_effect = lambda: self.coordinator._entry.data
+        self.coordinator.hass.config_entries = SimpleNamespace(
+            async_update_entry=lambda entry, data: setattr(entry, "data", data)
+        )
+        self.client.reset_mock()
+        if stage == "delete_unknown":
+            self.client.remove_last_indication.side_effect = api.MosRuUncertainWriteError()
+        elif stage == "send_rejected_after_delete":
+            self.client.send_reading.side_effect = api.MosRuApiError("rejected")
+        else:
+            self.client.send_reading.side_effect = api.MosRuUncertainWriteError()
+        result = self.coordinator._submit(replace=True)
+        self.assertEqual(result["operation_results"]["холодная"]["stage"], stage)
+        self.coordinator._persist_operation_guard(result)
+        stored = self.coordinator._entry.data
+        self.assertEqual(stored["last_submission"]["confirmed_ids"], ["hot"])
+        self.client.reset_mock(side_effect=True)
+        self.client.get_device_info.return_value = self.info
+        self.coordinator._last_write_at = float("-inf")
+        return stored
+
+    def assert_retry_only_sends_missing_meter(self, stage):
+        stored = self.restart_after_failed_replacement(stage)
+        self.info["cold"]["reading_period"] = "2026-11-30"
+        restored, self.coordinator._entry.data = self.poll_after_restart(stored)
+        self.assertEqual(restored["last_status"], "partial")
+        self.assert_no_writes()
+        result = self.coordinator._submit(confirmed_retry=True)
+        self.assertEqual(result["last_status"], "success")
+        self.client.remove_last_indication.assert_not_called()
+        self.client.send_reading.assert_called_once_with(
+            "synthetic-place", "cold", 106, period="2026-12-31"
+        )
+    def test_retry_after_replacement_only_sends_missing_meter(self):
+        self.assert_retry_only_sends_missing_meter("send_unknown_after_delete")
+
+    def test_retry_after_rejected_replacement_only_sends_missing_meter(self):
+        self.assert_retry_only_sends_missing_meter("send_rejected_after_delete")
+
+    def test_retry_after_uncertain_delete_only_sends_missing_meter(self):
+        self.assert_retry_only_sends_missing_meter("delete_unknown")
+
+    def test_retry_after_replacement_respects_current_portal_period(self):
+        stored = self.restart_after_failed_replacement()
+        restored, self.coordinator._entry.data = self.poll_after_restart(stored)
+        self.assertEqual(restored["last_status"], "partial")
+        result = self.coordinator._submit(confirmed_retry=True)
+        self.assertEqual(result["last_status"], "already_submitted")
+        self.assert_no_writes()
+
+    def test_retry_after_replacement_ignores_stale_confirmation_from_old_build(self):
+        stored = self.restart_after_failed_replacement()
+        stored["last_submission"]["confirmed_ids"] = ["cold", "hot"]
+        self.info["cold"]["reading_period"] = "2026-11-30"
+        _, self.coordinator._entry.data = self.poll_after_restart(stored)
+        self.assert_no_writes()
+        self.coordinator._submit(confirmed_retry=True)
+        self.client.send_reading.assert_called_once_with(
+            "synthetic-place", "cold", 106, period="2026-12-31"
+        )
+        self.client.remove_last_indication.assert_not_called()
+
     def test_confirmed_retry_requires_partial_and_unchanged_bindings(self):
         with self.assertRaises(namespace["UpdateFailed"]):
             self.coordinator._submit(confirmed_retry=True)

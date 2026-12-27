@@ -82,8 +82,12 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         confirmed = set(saved.get("confirmed_ids", ()))
         for label, meter_id in saved["scope"]["meters"].items():
             operation = saved.get("operation_results", {}).get(label, {})
-            if operation.get("stage") in ("submitted", "already_submitted"):
+            stage = operation.get("stage")
+            if stage in ("submitted", "already_submitted"):
                 confirmed.add(meter_id)
+            elif stage in ("delete_unknown", "send_unknown_after_delete", "send_rejected_after_delete"):
+                # После удаления прежнее подтверждение устарело, в том числе в старых записях.
+                confirmed.discard(meter_id)
         return confirmed
 
     def _get_effective_config(self) -> dict[str, Any]:
@@ -199,11 +203,10 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "period": period,
             "last_status": result["last_status"],
             "operation_results": result.get("operation_results", {}),
+            "confirmed_ids": self._confirmed_ids(previous, period),
         }
         # Сохранить подтверждения даже для временно отвязанных приборов.
-        saved["confirmed_ids"] = sorted(
-            self._confirmed_ids(previous, period) | self._confirmed_ids(saved, period)
-        )
+        saved["confirmed_ids"] = sorted(self._confirmed_ids(saved, period))
         previous_meters = previous.get("scope", {}).get("meters", {})
         for kind, (_, _, label) in PRIMARY_METERS.items():
             key = f"last_{kind}"
