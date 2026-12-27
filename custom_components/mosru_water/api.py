@@ -7,7 +7,7 @@ import math
 import re
 import time
 import urllib.parse
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
 
 import requests
@@ -173,12 +173,10 @@ class MosRuSession(requests.Session):
 
 
 def _period_end_of_month(today: date | None = None) -> str:
-    """Последний день текущего месяца в формате YYYY-MM-DD.
-
-    ed.mos.ru привязывает показание к расчётному периоду, а не к дате отправки:
-    в запросе всегда стоит конец месяца (например 2026-08-31).
-    """
+    """С 1-го по 3-е число портал принимает показания за предыдущий месяц."""
     day = today or date.today()
+    if day.day <= 3:
+        day = day.replace(day=1) - timedelta(days=1)
     last = calendar.monthrange(day.year, day.month)[1]
     return day.replace(day=last).isoformat()
 
@@ -982,7 +980,7 @@ class MosRuClient:
         """Передать показание счётчика (в м³).
 
         period — конец расчётного месяца (YYYY-MM-DD), как ждёт портал; по
-        умолчанию последний день текущего месяца.
+        умолчанию вычисляется по правилам формы портала.
         Значение уходит целым числом: портал принимает только целые м³.
 
         Raises:

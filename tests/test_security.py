@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import functools
 import importlib.util
 import io
+import json
 import logging
 from pathlib import Path
 import re
@@ -38,7 +39,8 @@ namespace.update(dict(threading=threading, time=time, functools=functools,
     MosRuClient=api.MosRuClient, MosRuAuthError=api.MosRuAuthError,
     MosRuApiError=api.MosRuApiError, MosRuTemporaryError=api.MosRuTemporaryError,
     MosRuAlreadySubmittedError=api.MosRuAlreadySubmittedError,
-    normalized_reading=api.normalized_reading, UpdateFailed=type('UpdateFailed', (Exception,), {}),
+    normalized_reading=api.normalized_reading, _period_end_of_month=api._period_end_of_month,
+    UpdateFailed=type('UpdateFailed', (Exception,), {}),
     ConfigEntryAuthFailed=type('ConfigEntryAuthFailed', (Exception,), {})))
 module = ast.Module(body=[ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0), cls], type_ignores=[])
 exec(compile(ast.fix_missing_locations(module), str(ROOT / 'coordinator.py'), 'exec'), namespace)
@@ -50,21 +52,27 @@ class ReadingSafetyTests(unittest.TestCase):
         self.coordinator._io_lock = threading.Lock()
         self.coordinator._last_write_at = float('-inf')
         self.coordinator._manual_pending = False
-        self.coordinator._submitted_month = None
         self.coordinator._invalidate_client = Mock()
         self.config = {const.CONF_COLD_ENTITY: 'sensor.cold', const.CONF_HOT_ENTITY: 'sensor.hot',
                        const.CONF_COLD_ID: 'cold', const.CONF_HOT_ID: 'hot'}
         self.coordinator._get_effective_config = Mock(return_value=self.config)
-        now = datetime.now(timezone.utc)
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        clock = patch.object(namespace['dt_util'], 'now', return_value=now)
+        self.now = clock.start()
+        self.addCleanup(clock.stop)
         self.states = {entity: SimpleNamespace(state=value, attributes={'unit_of_measurement': 'm³'},
             last_reported=now, last_updated=now) for entity, value in [('sensor.cold', '105.6'), ('sensor.hot', '52.2')]}
         self.coordinator.hass = SimpleNamespace(states=SimpleNamespace(get=self.states.get))
         self.client = Mock()
         self.info = {'cold': {'current_reading': 100, 'readonly': False,
-            'reading_period': now.strftime('%Y-%m-01')}, 'hot': {'current_reading': 50,
-            'readonly': False, 'reading_period': now.strftime('%Y-%m-01')}}
+            'reading_period': '2026-11-30'}, 'hot': {'current_reading': 50,
+            'readonly': False, 'reading_period': '2026-11-30'}}
         self.client.get_device_info.return_value = self.info
         self.coordinator._prepare_client = Mock(return_value=(self.client, 'synthetic-place'))
+
+    def set_current_period(self):
+        for info in self.info.values():
+            info['reading_period'] = api._period_end_of_month(self.now().date())
 
     def assert_no_writes(self):
         self.client.send_reading.assert_not_called()
@@ -107,6 +115,7 @@ class ReadingSafetyTests(unittest.TestCase):
         self.assertEqual(result['operation_results']['ID hot-extra']['stage'], 'send_unknown')
 
     def test_invalid_values_never_reach_network(self):
+        self.set_current_period()
         for value in ('nan', 'inf', '-1', '1e100', 'unknown'):
             with self.subTest(value=value):
                 self.coordinator._last_write_at = float('-inf')
@@ -122,13 +131,14 @@ class ReadingSafetyTests(unittest.TestCase):
             self.coordinator._submit()
         self.assert_no_writes()
         self.coordinator._last_write_at = float('-inf')
-        self.states['sensor.hot'].last_reported = datetime.now(timezone.utc)
+        self.states['sensor.hot'].last_reported = self.now()
         self.states['sensor.hot'].attributes['unit_of_measurement'] = 'L'
         with self.assertRaises(namespace['UpdateFailed']):
             self.coordinator._submit()
         self.assert_no_writes()
 
     def test_both_counters_validated_before_first_delete(self):
+        self.set_current_period()
         for changed in ({'readonly': True}, {'current_reading': None},
                         {'current_reading': 500}, {'current_reading': -1000},
                         {'reading_period': '2000-01-31'}):
@@ -160,6 +170,7 @@ class ReadingSafetyTests(unittest.TestCase):
         self.assertEqual(result['last_status'], 'success')
 
     def test_unknown_put_after_delete_reports_partial_and_stops(self):
+        self.set_current_period()
         self.client.send_reading.side_effect = api.MosRuTemporaryError('synthetic timeout')
         result = self.coordinator._submit(replace=True)
         self.assertEqual(result['last_status'], 'partial')
@@ -179,15 +190,16 @@ class ReadingSafetyTests(unittest.TestCase):
         self.client.send_reading.side_effect = api.MosRuApiError('rejected')
         with self.assertRaises(namespace['UpdateFailed']):
             self.coordinator._submit()
-        self.assertIsNone(self.coordinator._submitted_month)
+        self.assertNotIn("last_submission", self.config)
 
     def test_first_put_auth_failure_requests_reauth_without_block(self):
         self.client.send_reading.side_effect = api.MosRuAuthError('expired')
         with self.assertRaises(namespace['ConfigEntryAuthFailed']):
             self.coordinator._submit()
-        self.assertIsNone(self.coordinator._submitted_month)
+        self.assertNotIn("last_submission", self.config)
 
     def test_rejected_put_after_delete_is_still_partial(self):
+        self.set_current_period()
         self.client.send_reading.side_effect = api.MosRuApiError('rejected')
         result = self.coordinator._submit(replace=True)
         self.assertEqual(result['last_status'], 'partial')
@@ -208,27 +220,153 @@ class ReadingSafetyTests(unittest.TestCase):
         self.assertNotIn('last_submitted_at', result)
 
     def test_current_closed_period_is_already_submitted_without_put(self):
+        self.set_current_period()
         for info in self.info.values():
             info['readonly'] = True
         result = self.coordinator._submit()
         self.assertEqual(result['last_status'], 'already_submitted')
         self.assert_no_writes()
 
+    def test_current_period_with_transfer_enabled_skips_only_submitted_counter(self):
+        self.info['cold']['reading_period'] = '2026-12-31'
+        result = self.coordinator._submit()
+        self.assertEqual(result['operation_results']['холодная']['stage'], 'already_submitted')
+        self.client.send_reading.assert_called_once_with('synthetic-place', 'hot', 52, period='2026-12-31')
+        self.client.remove_last_indication.assert_not_called()
+
+    def test_period_used_for_replace_and_duplicate_check_on_january_third(self):
+        self.now.return_value = datetime(2027, 1, 3, tzinfo=timezone.utc)
+        for state in self.states.values():
+            state.last_reported = self.now()
+        self.set_current_period()
+        self.assertEqual(self.coordinator._submit()['last_status'], 'already_submitted')
+        self.assert_no_writes()
+        self.coordinator._last_write_at = float('-inf')
+        self.coordinator._submit(replace=True)
+        self.assertEqual(self.client.remove_last_indication.call_count, 2)
+        self.assertEqual([call.kwargs['period'] for call in self.client.send_reading.call_args_list],
+                         ['2026-12-31', '2026-12-31'])
+
+    def poll_after_restart(self, data):
+        # New coordinator, JSON round-trip through the config entry, no in-memory state.
+        entry = SimpleNamespace(data=json.loads(json.dumps(data)), options={})
+        coordinator = namespace['MosRuWaterCoordinator']()
+        coordinator._entry = entry
+        coordinator._io_lock = threading.Lock()
+        coordinator._last_write_at = float('-inf')
+        coordinator._invalidate_client = Mock()
+        coordinator._prepare_client = self.coordinator._prepare_client
+        coordinator._persist_user_place_id = Mock()
+        coordinator._persist_cookies = Mock()
+        coordinator.hass = SimpleNamespace(
+            states=self.coordinator.hass.states,
+            async_add_executor_job=AsyncMock(side_effect=lambda fn: fn()),
+            config_entries=SimpleNamespace(
+                async_update_entry=lambda entry, data: setattr(entry, 'data', data)
+            ),
+        )
+        result = asyncio.run(coordinator._async_update_data())
+        return result, entry.data
+
+    def test_restart_restores_success_and_skips_stale_portal(self):
+        initial, saved = self.poll_after_restart(self.config)
+        self.assertEqual(self.client.send_reading.call_count, 2)
+        self.client.reset_mock()
+        restored, _ = self.poll_after_restart(saved)
+        self.assert_no_writes()
+        self.assertEqual(restored['last_status'], 'success')
+        self.assertEqual(restored['last_submitted_at'], initial['last_submitted_at'].isoformat())
+        self.assertEqual(restored['operation_results'], initial['operation_results'])
+        self.assertTrue(restored['cold_readonly'])
+        self.assertTrue(restored['hot_readonly'])
+
+    def test_restart_without_saved_state_skips_both_current_counters(self):
+        self.set_current_period()
+        result, _ = self.poll_after_restart(self.config)
+        self.assert_no_writes()
+        self.assertEqual(result['last_status'], 'already_submitted')
+        self.assertNotIn('last_submitted_at', result)
+        self.assertTrue(result['cold_readonly'])
+        self.assertTrue(result['hot_readonly'])
+
+    def test_upgrade_after_submit_day_recognizes_portal_without_inventing_timestamp(self):
+        self.now.return_value += timedelta(days=4)
+        self.set_current_period()
+        result, _ = self.poll_after_restart(self.config)
+        self.assert_no_writes()
+        self.assertEqual(result['last_status'], 'already_submitted')
+        self.assertNotIn('last_submitted_at', result)
+
+    def test_restart_after_success_on_a_later_day(self):
+        initial, saved = self.poll_after_restart(self.config)
+        self.now.return_value += timedelta(days=4)
+        self.client.reset_mock()
+        result, _ = self.poll_after_restart(saved)
+        self.assert_no_writes()
+        self.assertEqual(result['last_status'], 'success')
+        self.assertEqual(result['last_submitted_at'], initial['last_submitted_at'].isoformat())
+        self.assertTrue(result['cold_readonly'])
+
+    def test_restart_after_partial_does_not_retry_unknown_write(self):
+        self.client.send_reading.side_effect = [{}, api.MosRuTemporaryError('timeout')]
+        initial, saved = self.poll_after_restart(self.config)
+        self.assertEqual(initial['last_status'], 'partial')
+        self.client.reset_mock()
+        restored, _ = self.poll_after_restart(saved)
+        self.assert_no_writes()
+        self.assertEqual(restored['last_status'], 'partial')
+        self.assertEqual(restored['operation_results'], initial['operation_results'])
+
+    def test_saved_result_does_not_block_next_period_or_another_place(self):
+        _, saved = self.poll_after_restart(self.config)
+        self.client.reset_mock()
+        self.poll_after_restart({**saved, const.CONF_USER_PLACE_ID: 'new-place'})
+        self.assertEqual(self.client.send_reading.call_count, 2)
+        self.client.reset_mock()
+        self.now.return_value = datetime(2027, 1, 20, tzinfo=timezone.utc)
+        for state in self.states.values():
+            state.last_reported = self.now()
+        self.poll_after_restart(saved)
+        self.assertEqual(self.client.send_reading.call_count, 2)
+        self.assertEqual(self.client.send_reading.call_args.kwargs['period'], '2027-01-31')
+
+    def test_repeated_manual_submit_skips_stale_portal_after_restart(self):
+        _, saved = self.poll_after_restart(self.config)
+        self.client.reset_mock()
+        self.config.update(saved)
+        result = self.coordinator._submit()
+        self.assertEqual(result['last_status'], 'already_submitted')
+        self.assert_no_writes()
+
     def test_partial_guard_is_persisted_and_cleared_only_after_confirmed_write(self):
-        self.coordinator._entry = SimpleNamespace(data={})
+        self.coordinator._entry = SimpleNamespace(data=self.config, options={})
+        self.coordinator._get_effective_config.side_effect = lambda: self.coordinator._entry.data
         updates = []
         def update(entry, *, data):
             entry.data = data
             updates.append(data)
         self.coordinator.hass.config_entries = SimpleNamespace(async_update_entry=update)
-        self.coordinator._persist_operation_guard({'last_status': 'partial', 'operation_results': {'cold': 'unknown'}})
-        self.assertEqual(updates[-1]['submission_blocked_month'], self.coordinator._current_month())
-        self.coordinator._persist_operation_guard({'last_status': 'success'})
-        self.assertNotIn('submission_blocked_month', updates[-1])
+        partial = {'last_status': 'partial', 'submission_period': '2026-12-31',
+                   'operation_results': {'холодная': {'stage': 'send_unknown'}}}
+        self.coordinator._persist_operation_guard(partial)
+        self.assertEqual(updates[-1]['last_submission']['last_status'], 'partial')
+        self.coordinator._persist_operation_guard({**partial, 'last_status': 'already_submitted'})
+        self.assertEqual(updates[-1]['last_submission']['last_status'], 'partial')
+        self.coordinator._persist_operation_guard({**partial, 'last_status': 'success'})
+        self.assertEqual(updates[-1]['last_submission']['last_status'], 'success')
+
+    def test_legacy_partial_guard_survives_upgrade(self):
+        result, _ = self.poll_after_restart({
+            **self.config, 'submission_blocked_month': '2026-12',
+            'last_operation': {'холодная': {'stage': 'send_unknown'}},
+        })
+        self.assert_no_writes()
+        self.assertEqual(result['last_status'], 'partial')
 
     def test_concurrent_replace_and_poll_do_not_share_session(self):
+        self.set_current_period()
         started, release = threading.Event(), threading.Event()
-        def send(*args):
+        def send(*args, **kwargs):
             started.set()
             self.assertTrue(release.wait(2))
             return {}

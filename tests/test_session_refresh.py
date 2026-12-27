@@ -1,10 +1,13 @@
 """Exercise coordinator session expiry and recovery without running HA."""
 import ast
 import threading
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
+
+from test_api import api
 
 SOURCE = Path(__file__).resolve().parents[1] / 'custom_components/mosru_water/coordinator.py'
 
@@ -20,12 +23,17 @@ class SessionRefreshTest(unittest.TestCase):
         tree = ast.parse(SOURCE.read_text())
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef))
         cls.bases = []
-        names = {'_prepare_client', '_fetch_device_info', '_fetch_device_info_unlocked', '_invalidate_client'}
+        names = {
+            '_submission_scope', '_saved_submission', '_already_submitted',
+            '_prepare_client', '_fetch_device_info', '_fetch_device_info_unlocked', '_invalidate_client',
+        }
         cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
         module = ast.Module(body=[ast.ImportFrom(module='__future__', names=[
             ast.alias(name='annotations')], level=0), cls], type_ignores=[])
         self.clock = Mock(return_value=10000)
-        ns = {'time': SimpleNamespace(monotonic=self.clock), 'ED_SESSION_REFRESH_SECONDS': 2400,
+        ns = {'dt_util': SimpleNamespace(now=datetime.now),
+              '_period_end_of_month': api._period_end_of_month,
+              'time': SimpleNamespace(monotonic=self.clock), 'ED_SESSION_REFRESH_SECONDS': 2400,
               'MosRuAuthError': AuthError, 'MosRuTemporaryError': TemporaryError,
               'MosRuApiError': ApiError, 'ConfigEntryAuthFailed': ReauthRequired,
               'UpdateFailed': ApiError, '_LOGGER': Mock()}

@@ -73,8 +73,12 @@ class PeriodTest(unittest.TestCase):
     def test_last_day_stays(self):
         self.assertEqual(_period_end_of_month(date(2026, 4, 30)), "2026-04-30")
 
-    def test_december(self):
-        self.assertEqual(_period_end_of_month(date(2026, 12, 1)), "2026-12-31")
+    def test_first_three_days_use_previous_month(self):
+        for day in (1, 2, 3):
+            with self.subTest(day=day):
+                self.assertEqual(_period_end_of_month(date(2027, 1, day)), "2026-12-31")
+        self.assertEqual(_period_end_of_month(date(2027, 1, 4)), "2027-01-31")
+        self.assertEqual(_period_end_of_month(date(2024, 3, 3)), "2024-02-29")
 
 
 class ParseResponseTest(unittest.TestCase):
