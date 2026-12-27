@@ -932,42 +932,98 @@ class MosRuClient:
 
     def get_counters(self, user_place_id: str) -> list[dict]:
         """Список счётчиков воды для мастера настройки."""
-        result: list[dict] = []
-        for place in self._counters_payload(user_place_id):
-            for c in place.get("activeCounters") or []:
-                counter_id = str(c.get("counterId") or "")
-                if not counter_id:
-                    continue
-                result.append({
-                    "id":   counter_id,
-                    "name": c.get("num", ""),
-                    "type": c.get("typeName", ""),   # ХВС / ГВС
-                })
-        return result
+        return [
+            {"id": meter_id, "name": info["number"], "type": info["type"]}
+            for meter_id, info in self.get_device_info(user_place_id).items()
+        ]
 
     def get_device_info(self, user_place_id: str) -> dict[str, dict]:
-        """Текущий статус счётчиков: показания, поверка, доступность отправки.
+        """Основной источник — listByPayerCode, резервный — getWaterInformation."""
+        try:
+            return self._primary_device_info(user_place_id)
+        except MosRuAuthError:
+            raise  # Координатор обновит сессию и повторит чтение.
+        except MosRuApiError:
+            return self._water_information(user_place_id)
 
-        Returns: {counter_id: {type, number, current_reading, reading_period,
-                               readonly, inspection_date, inspection_status}}
-        """
+    def _primary_device_info(self, user_place_id: str) -> dict[str, dict]:
         result: dict[str, dict] = {}
-        for place in self._counters_payload(user_place_id):
-            for c in place.get("activeCounters") or []:
+        places = self._counters_payload(user_place_id)
+        found = False
+        for place in places:
+            if not isinstance(place, dict):
+                raise MosRuApiError("Неожиданный формат списка квартир")
+            if str(place.get("userPlaceId")) != str(user_place_id):
+                continue
+            found = True
+            counters = place.get("activeCounters")
+            if counters is None:
+                continue
+            if not isinstance(counters, list):
+                raise MosRuApiError("Неожиданный формат списка счётчиков")
+            for c in counters:
+                if not isinstance(c, dict):
+                    raise MosRuApiError("Неожиданный формат счётчика")
                 counter_id = str(c.get("counterId") or "")
                 if not counter_id or counter_id in result:
                     continue
                 last = c.get("lastIndication") or {}
+                if not isinstance(last, dict):
+                    raise MosRuApiError("Неожиданный формат показания")
                 result[counter_id] = {
                     "type":              c.get("typeName", ""),
                     "number":            c.get("num", ""),
                     "current_reading":   last.get("indication"),
                     "reading_period":    last.get("period"),
-                    # enableTransfer=False — портал сейчас не принимает показания
                     "readonly":          not c.get("enableTransfer", True),
                     "inspection_date":   c.get("checkUpDate"),
                     "inspection_status": c.get("checkupStatus", ""),
                 }
+        if places and not found:
+            raise MosRuApiError("В ответе нет выбранной квартиры")
+        return result
+
+    def _water_information(self, user_place_id: str) -> dict[str, dict]:
+        """Резервное чтение. Для записи нужна проверка по основному API."""
+        response = self._request_json(
+            "GET",
+            f"{_ED_COUNTERS}/getWaterInformation",
+            params={"userPlaceId": user_place_id},
+            headers=_XHR_HEADERS,
+            retries=_RETRY_ATTEMPTS,
+        )
+        data = response.get("data")
+        if (not isinstance(data, dict) or str(data.get("userPlaceId")) != str(user_place_id)
+                or not isinstance(data.get("counters"), list)):
+            raise MosRuApiError("Неожиданный ответ getWaterInformation")
+        result = {}
+        for counter in data["counters"]:
+            if not isinstance(counter, dict) or not isinstance(counter.get("isActive"), bool):
+                raise MosRuApiError("Неожиданный формат счётчика воды")
+            if not counter["isActive"]:
+                continue
+            counter_id = str(counter.get("counterId") or "")
+            if not counter_id or counter_id in result:
+                raise MosRuApiError("Некорректный ID счётчика воды")
+            current = counter.get("currentPeriodValue")
+            previous = counter.get("lastPeriodValue")
+            for value in (current, previous):
+                if value is not None and (type(value) not in (int, float)
+                                          or not 0 <= value <= 1_000_000_000):
+                    raise MosRuApiError("Некорректное показание счётчика воды")
+            # lastPeriod относится к lastPeriodValue. Для другого значения
+            # текущего периода в ответе нет однозначной даты.
+            period = counter.get("lastPeriod") if current is None or current == previous else None
+            result[counter_id] = {
+                "type": counter.get("typeName", ""),
+                "number": counter.get("num", ""),
+                "current_reading": current if current is not None else previous,
+                "reading_period": period,
+                "readonly": True,
+                "inspection_date": counter.get("checkUpDate"),
+                "inspection_status": "",
+                "fallback": True,
+            }
         return result
 
     def send_reading(

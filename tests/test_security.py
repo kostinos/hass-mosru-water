@@ -268,6 +268,20 @@ class ReadingSafetyTests(unittest.TestCase):
         result = asyncio.run(coordinator._async_update_data())
         return result, entry.data
 
+    def test_fallback_is_read_only_for_auto_manual_and_replace(self):
+        for info in self.info.values():
+            info.update(fallback=True, readonly=True)
+        result, _ = self.poll_after_restart(self.config)
+        self.assertTrue(result["cold_readonly"])
+        self.assertTrue(result["hot_readonly"])
+        self.assertEqual(result["cold_current"], 100)
+        self.assert_no_writes()
+        for replace in (False, True):
+            self.coordinator._last_write_at = float("-inf")
+            with self.assertRaises(namespace["UpdateFailed"]):
+                self.coordinator._submit(replace=replace)
+            self.assert_no_writes()
+
     def test_existing_pair_uses_options_over_entry_data(self):
         options = {**self.config, "submit_day": 20}
         data = {**self.config, "cold_counter_id": "old-cold", "hot_counter_id": "old-hot",

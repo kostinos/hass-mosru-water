@@ -380,6 +380,8 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             info = device_map.get(counter_id)
             if not info:
                 raise UpdateFailed('Счётчик не найден в выбранной квартире')
+            if info.get("fallback"):
+                raise UpdateFailed("Доступно только резервное чтение. Отправка и замена приостановлены")
             if not replace and self._already_submitted(info, label, period, saved):
                 closed_current.add(counter_id)
                 continue
@@ -538,7 +540,8 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 }
 
         submit_day = int(cfg.get(CONF_SUBMIT_DAY, 20))
-        if now.day == submit_day and "last_status" not in result:
+        fallback = any(info.get("fallback") for info in device_data["available_meters"].values())
+        if now.day == submit_day and "last_status" not in result and not fallback:
             try:
                 submit_result = await self.hass.async_add_executor_job(self._submit)
                 self._persist_operation_guard(submit_result)
