@@ -493,6 +493,91 @@ class ReadingSafetyTests(unittest.TestCase):
         self.assertEqual(restored['last_status'], 'partial')
         self.assertEqual(restored['operation_results'], initial['operation_results'])
 
+    def test_partial_survives_added_meter_and_restart_with_old_config_entry(self):
+        self.config[const.CONF_USER_PLACE_ID] = "synthetic-place"
+        self.client.send_reading.side_effect = api.MosRuUncertainWriteError()
+        initial, saved = self.poll_after_restart(self.config)
+        saved["last_submission"].pop("confirmed_ids")
+        self.client.reset_mock()
+        self.configure_four_meters()
+        options = {const.CONF_EXTRA_METERS: {"cold-extra": "sensor.cold_extra"}}
+        restored, entry = self.poll_after_restart(saved, options)
+        self.assert_no_writes()
+        self.assertEqual(restored["last_status"], "partial")
+        self.assertEqual(restored["operation_results"], initial["operation_results"])
+        self.assertEqual(entry["last_submission"], saved["last_submission"])
+        self.config.update(entry)
+        self.config.update(options)
+        with self.assertRaises(namespace["UpdateFailed"]):
+            self.coordinator._submit()
+        self.assert_no_writes()
+
+    def test_added_meter_after_success_only_sends_new_meter(self):
+        _, saved = self.poll_after_restart(self.config)
+        saved["last_submission"].pop("confirmed_ids")
+        self.client.reset_mock()
+        self.configure_four_meters()
+        options = {const.CONF_EXTRA_METERS: {"cold-extra": "sensor.cold_extra"}}
+        result, entry = self.poll_after_restart(saved, options)
+        self.client.send_reading.assert_called_once_with(
+            "synthetic-place", "cold-extra", 106, period="2026-12-31"
+        )
+        self.assertEqual(result["last_status"], "success")
+        self.assertEqual(result["operation_results"]["холодная"]["stage"], "already_submitted")
+        self.assertEqual(result["operation_results"]["горячая"]["stage"], "already_submitted")
+        self.client.reset_mock()
+        self.poll_after_restart(entry, options)
+        self.assert_no_writes()
+
+    def test_removed_and_readded_meter_is_not_sent_again(self):
+        self.configure_four_meters()
+        _, saved = self.poll_after_restart(self.config)
+        self.client.reset_mock()
+        _, saved = self.poll_after_restart(saved, {const.CONF_EXTRA_METERS: {}})
+        self.assert_no_writes()
+        self.poll_after_restart(saved, self.config)
+        self.assert_no_writes()
+
+    def test_confirmed_id_survives_intervening_send_while_meter_is_unbound(self):
+        self.configure_four_meters()
+        first = {**self.config, const.CONF_EXTRA_METERS: {"cold-extra": "sensor.cold_extra"}}
+        _, saved = self.poll_after_restart(first)
+        self.client.reset_mock()
+        second = {const.CONF_EXTRA_METERS: {"hot-extra": "sensor.hot_extra"}}
+        _, saved = self.poll_after_restart(saved, second)
+        self.client.send_reading.assert_called_once_with(
+            "synthetic-place", "hot-extra", 52, period="2026-12-31"
+        )
+        self.client.reset_mock()
+        self.poll_after_restart(saved, self.config)
+        self.assert_no_writes()
+
+    def test_rebound_primary_id_does_not_inherit_previous_meter_status(self):
+        _, saved = self.poll_after_restart(self.config)
+        self.client.reset_mock()
+        self.configure_four_meters()
+        options = {const.CONF_COLD_ID: "cold-extra", const.CONF_COLD_ENTITY: "sensor.cold_extra"}
+        self.now.return_value += timedelta(days=1)
+        result, _ = self.poll_after_restart(saved, options)
+        self.assertNotIn("last_cold", result)
+        self.assertFalse(result["cold_readonly"])
+        self.assertTrue(result["hot_readonly"])
+        self.assert_no_writes()
+
+    def test_partial_does_not_block_next_period_or_other_place(self):
+        self.client.send_reading.side_effect = api.MosRuUncertainWriteError()
+        _, saved = self.poll_after_restart(self.config)
+        self.client.send_reading.side_effect = None
+        self.client.reset_mock()
+        self.poll_after_restart({**saved, const.CONF_USER_PLACE_ID: "new-place"})
+        self.assertEqual(self.client.send_reading.call_count, 2)
+        self.client.reset_mock()
+        self.now.return_value = datetime(2027, 1, 20, tzinfo=timezone.utc)
+        for state in self.states.values():
+            state.last_reported = self.now()
+        self.poll_after_restart(saved)
+        self.assertEqual(self.client.send_reading.call_count, 2)
+
     def test_saved_result_does_not_block_next_period_or_another_place(self):
         _, saved = self.poll_after_restart(self.config)
         self.client.reset_mock()

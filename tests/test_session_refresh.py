@@ -25,7 +25,7 @@ class SessionRefreshTest(unittest.TestCase):
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef))
         cls.bases = []
         names = {
-            '_submission_scope', '_saved_submission', '_already_submitted',
+            '_submission_scope', '_saved_submission', '_confirmed_ids', '_already_submitted',
             '_prepare_client', '_fetch_device_info', '_fetch_device_info_unlocked', '_invalidate_client',
         }
         cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]

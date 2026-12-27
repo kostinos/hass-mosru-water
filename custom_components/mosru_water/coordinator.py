@@ -57,7 +57,7 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
     def _submission_scope(self, cfg: dict[str, Any]) -> dict[str, Any]:
-        """Не переносить результаты на другую квартиру или другой набор счётчиков."""
+        """Зафиксировать привязки на момент операции для восстановления по ID."""
         return {
             "place": str(cfg.get(CONF_USER_PLACE_ID) or ""),
             "meters": {
@@ -69,9 +69,22 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _saved_submission(self, cfg: dict[str, Any]) -> dict[str, Any]:
         saved = cfg.get("last_submission") or {}
-        if saved.get("scope") != self._submission_scope(cfg):
+        scope = saved.get("scope") or {}
+        if scope.get("place") != str(cfg.get(CONF_USER_PLACE_ID) or ""):
             return {}
         return saved
+
+    @staticmethod
+    def _confirmed_ids(saved: dict[str, Any], period: str) -> set[str]:
+        if saved.get("period") != period:
+            return set()
+        # В старых записях есть только соответствие меток и ID на момент отправки.
+        confirmed = set(saved.get("confirmed_ids", ()))
+        for label, meter_id in saved["scope"]["meters"].items():
+            operation = saved.get("operation_results", {}).get(label, {})
+            if operation.get("stage") in ("submitted", "already_submitted"):
+                confirmed.add(meter_id)
+        return confirmed
 
     def _get_effective_config(self) -> dict[str, Any]:
         data = dict(self._entry.data)
@@ -166,13 +179,8 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
     @staticmethod
-    def _already_submitted(info: dict[str, Any], label: str, period: str, saved: dict[str, Any]) -> bool:
-        if info.get("reading_period") == period:
-            return True
-        if saved.get("period") != period:
-            return False
-        operation = saved.get("operation_results", {}).get(label, {})
-        return operation.get("stage") in ("submitted", "already_submitted")
+    def _already_submitted(info: dict[str, Any], meter_id: str, period: str, confirmed: set[str]) -> bool:
+        return info.get("reading_period") == period or meter_id in confirmed
 
     def _persist_operation_guard(self, result: dict[str, Any]) -> None:
         """Сохранять подтверждённые операции и неопределённые исходы между запусками."""
@@ -184,16 +192,29 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 and previous.get("period") == period
                 and previous.get("last_status") in ("success", "partial")):
             return
+        scope = self._submission_scope(cfg)
         saved = {
-            "scope": self._submission_scope(cfg),
+            "scope": scope,
             "period": period,
             "last_status": result["last_status"],
             "operation_results": result.get("operation_results", {}),
         }
-        for key in ("last_cold", "last_hot", "last_submitted_at"):
-            value = result.get(key, previous.get(key))
-            if value is not None:
-                saved[key] = value.isoformat() if isinstance(value, datetime) else value
+        # Сохранить подтверждения даже для временно отвязанных приборов.
+        saved["confirmed_ids"] = sorted(
+            self._confirmed_ids(previous, period) | self._confirmed_ids(saved, period)
+        )
+        previous_meters = previous.get("scope", {}).get("meters", {})
+        for kind, (_, _, label) in PRIMARY_METERS.items():
+            key = f"last_{kind}"
+            if key in result:
+                saved[key] = result[key]
+            elif key in previous and previous_meters.get(label) == scope["meters"].get(label):
+                saved[key] = previous[key]
+        submitted_at = result.get("last_submitted_at", previous.get("last_submitted_at"))
+        if submitted_at is not None:
+            saved["last_submitted_at"] = (
+                submitted_at.isoformat() if isinstance(submitted_at, datetime) else submitted_at
+            )
         data["last_submission"] = saved
         # Старые записи хранили только блокировку частичной отправки.
         data.pop('submission_blocked_month', None)
@@ -265,25 +286,26 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         period = _period_end_of_month(dt_util.now().date())
         saved = self._saved_submission(cfg)
+        confirmed = self._confirmed_ids(saved, period)
 
-        def unavailable(meter_id: str, label: str) -> bool:
+        def unavailable(meter_id: str) -> bool:
             info = device_map.get(meter_id, {})
-            return info.get("readonly", True) or self._already_submitted(info, label, period, saved)
+            return info.get("readonly", True) or self._already_submitted(info, meter_id, period, confirmed)
 
         result = {
             "available_meters": device_map,
             "extra_readonly": {
-                meter_id: unavailable(meter_id, f"ID {meter_id}")
+                meter_id: unavailable(meter_id)
                 for meter_id in cfg.get(CONF_EXTRA_METERS, {})
             },
         }
-        for kind, (id_key, _, label) in PRIMARY_METERS.items():
+        for kind, (id_key, _, _) in PRIMARY_METERS.items():
             if not (meter_id := cfg.get(id_key)):
                 continue
             info = device_map.get(meter_id, {})
             result.update({
                 f"{kind}_current": info.get("current_reading"),
-                f"{kind}_readonly": unavailable(meter_id, label),
+                f"{kind}_readonly": unavailable(meter_id),
                 f"{kind}_inspection_date": info.get("inspection_date"),
                 f"{kind}_inspection_status": info.get("inspection_status", ""),
                 f"{kind}_reading_period": info.get("reading_period"),
@@ -365,6 +387,10 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise UpdateFailed("Для каждого счётчика нужен отдельный сенсор и уникальный ID")
         period = _period_end_of_month(dt_util.now().date())
         saved = self._saved_submission(cfg)
+        confirmed = self._confirmed_ids(saved, period)
+        if (saved.get("period") == period and saved.get("last_status") == "partial"
+                and saved["scope"] != self._submission_scope(cfg)):
+            raise UpdateFailed("После частичной отправки изменились привязки. Проверьте показания на портале")
         readings = [
             (meter_id, normalized_reading(self._read_sensor(entity_id)), label)
             for meter_id, entity_id, label in bindings
@@ -384,7 +410,7 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 raise UpdateFailed('Счётчик не найден в выбранной квартире')
             if info.get("fallback"):
                 raise UpdateFailed("Доступно только резервное чтение. Отправка и замена приостановлены")
-            if not replace and self._already_submitted(info, label, period, saved):
+            if not replace and self._already_submitted(info, counter_id, period, confirmed):
                 closed_current.add(counter_id)
                 continue
             if info.get('readonly', True):
@@ -525,10 +551,16 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         period = _period_end_of_month(now.date())
         saved = self._saved_submission(cfg)
         result = dict(device_data)
-        for key in ("last_cold", "last_hot", "last_submitted_at"):
-            if key in saved:
+        scope = self._submission_scope(cfg)
+        if "last_submitted_at" in saved:
+            result["last_submitted_at"] = saved["last_submitted_at"]
+        previous_meters = saved.get("scope", {}).get("meters", {})
+        for kind, (_, _, label) in PRIMARY_METERS.items():
+            key = f"last_{kind}"
+            if key in saved and previous_meters.get(label) == scope["meters"].get(label):
                 result[key] = saved[key]
-        if saved.get("period") == period:
+        if saved.get("period") == period and (
+                saved["last_status"] == "partial" or saved["scope"] == scope):
             result["last_status"] = saved["last_status"]
             result["operation_results"] = saved["operation_results"]
         elif cfg.get('submission_blocked_month') == period[:7]:
@@ -537,8 +569,9 @@ class MosRuWaterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         if "last_status" not in result:
             meters = device_data["available_meters"]
-            targets = self._submission_scope(cfg)["meters"]
-            if targets and all(meters.get(key, {}).get("reading_period") == period
+            targets = scope["meters"]
+            confirmed = self._confirmed_ids(saved, period)
+            if targets and all(self._already_submitted(meters.get(key, {}), key, period, confirmed)
                                for key in targets.values()):
                 result["last_status"] = "already_submitted"
                 result["operation_results"] = {
